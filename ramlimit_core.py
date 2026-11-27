@@ -8,15 +8,159 @@ launching a process into it.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import pwd
 import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 IS_WINDOWS = platform.system() == "Windows"
+MIB = 1024 ** 2
+
+
+def user_home() -> Path:
+    """The real user's home, even when the GUI was started with sudo."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and os.geteuid() == 0:
+        try:
+            return Path(pwd.getpwnam(sudo_user).pw_dir)
+        except KeyError:
+            pass
+    return Path.home()
+
+
+# Paths are resolved at call time so tests can override them with env vars and
+# so `sudo` uses the invoking user's home, not /root.
+def profile_path() -> Path:
+    return Path(os.environ.get("RAMLIMIT_PROFILES")
+                or user_home() / ".config" / "ramlimit" / "profiles.json")
+
+
+def runtime_dir() -> Path:
+    return Path(os.environ.get("RAMLIMIT_RUNTIME_DIR")
+                or user_home() / ".local" / "state" / "ramlimit")
+
+
+# -- profiles -------------------------------------------------------------------
+def load_profiles() -> dict:
+    try:
+        data = json.loads(profile_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_profiles(profiles: dict) -> None:
+    path = profile_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+
+
+# -- running-session state (shared between GUI and CLI) -------------------------
+def write_session_state(key: str, data: dict) -> None:
+    directory = runtime_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{key}.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def remove_session_state(key: str) -> None:
+    (runtime_dir() / f"{key}.json").unlink(missing_ok=True)
+
+
+def list_session_states() -> dict[str, dict]:
+    states = {}
+    directory = runtime_dir()
+    if not directory.exists():
+        return states
+    for path in directory.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                states[path.stem] = data
+        except (OSError, ValueError):
+            continue
+    return states
+
+
+def stop_session_state(key: str) -> bool:
+    """Stop a session recorded by the GUI. Returns False if it is unknown."""
+    states = list_session_states()
+    if key not in states:
+        return False
+    data = states[key]
+    pid = data.get("pid")
+
+    if IS_WINDOWS:
+        if pid:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=30)
+    elif pid:
+        pids = find_descendants(pid) + [pid]
+        for victim in pids:
+            try:
+                os.kill(victim, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not any(_pid_alive(p) for p in pids):
+                break
+            time.sleep(0.1)
+        for victim in pids:
+            if _pid_alive(victim):
+                try:
+                    os.kill(victim, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+
+    cgroup = data.get("cgroup")
+    if cgroup:
+        try:
+            Path(cgroup).rmdir()
+        except OSError:
+            pass
+    remove_session_state(key)
+    return True
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def notify(title: str, message: str) -> None:
+    """Best-effort desktop notification; always also append to a log file."""
+    try:
+        log = runtime_dir() / "notifications.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {title}: {message}\n")
+    except OSError:
+        pass
+    if not IS_WINDOWS and shutil_which("notify-send"):
+        try:
+            subprocess.run(["notify-send", title, message],
+                           capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def shutil_which(name: str) -> bool:
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return True
+    return False
 
 DEFAULT_ROOT = Path("/sys/fs/cgroup")
 
@@ -160,6 +304,55 @@ class Cgroup:
             )
 
 
+def _proc_children(pid: int) -> list[int]:
+    """Direct children of *pid*, via /proc (Linux)."""
+    children_file = Path("/proc") / str(pid) / "task" / str(pid) / "children"
+    try:
+        return [int(value) for value in children_file.read_text().split()]
+    except (OSError, ValueError):
+        # Fallback for systems without the `children` file.
+        result = []
+        for entry in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = entry.read_text().rsplit(")", 1)[1].split()
+                if int(fields[1]) == pid:
+                    result.append(int(entry.parent.name))
+            except (OSError, ValueError, IndexError):
+                continue
+        return result
+
+
+def find_descendants(pid: int) -> list[int]:
+    """All descendants of *pid* (Linux only)."""
+    if IS_WINDOWS or not (Path("/proc") / str(pid)).exists():
+        raise RuntimeError(f"process {pid} does not exist")
+    seen: set[int] = set()
+    stack = [pid]
+    while stack:
+        parent = stack.pop()
+        for child in _proc_children(parent):
+            if child != pid and child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return sorted(seen)
+
+
+def attach_tree(pid: int, cg: Cgroup) -> list[int]:
+    """Move a process and all of its existing descendants into *cg*."""
+    if IS_WINDOWS:
+        raise RuntimeError("attach-tree is only supported on Linux")
+    if not (Path("/proc") / str(pid)).exists():
+        raise RuntimeError(f"process {pid} does not exist")
+    pids = find_descendants(pid) + [pid]
+    cg.write("cgroup.procs", " ".join(str(p) for p in pids))
+    # A child may have been spawned between enumeration and the move.
+    extra = [p for p in find_descendants(pid) if p not in pids]
+    if extra:
+        cg.write("cgroup.procs", " ".join(str(p) for p in extra))
+        pids += extra
+    return sorted(set(pids))
+
+
 def spawn(cg: Cgroup, command: list[str], user: str | None = None) -> subprocess.Popen:
     """Start *command* inside *cg*.
 
@@ -230,8 +423,12 @@ class Session:
         self.root = root
         self.cg: Cgroup | None = None
         self.proc: subprocess.Popen | None = None
+        self.attached_pids: list[int] = []
 
-    def start(self) -> subprocess.Popen:
+    def ensure_cgroup(self) -> Cgroup:
+        """Create the cgroup and write its limits (idempotent)."""
+        if self.cg is not None:
+            return self.cg
         root = self.root or find_cgroup_root()
         check_memory_controller(root)
 
@@ -245,9 +442,17 @@ class Session:
             self.cg.write("memory.swap.max", self.swap)
         if self.oom_group:
             self.cg.write("memory.oom.group", 1)
+        return self.cg
 
+    def start(self) -> subprocess.Popen:
+        self.ensure_cgroup()
         self.proc = spawn(self.cg, self.command, self.user)
         return self.proc
+
+    def attach(self, pid: int) -> list[int]:
+        """Move an existing process tree into this cgroup (Linux only)."""
+        self.attached_pids = attach_tree(pid, self.ensure_cgroup())
+        return self.attached_pids
 
     def poll(self) -> int | None:
         """Return the exit code, or None while the process is still running."""

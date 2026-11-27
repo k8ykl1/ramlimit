@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""ramlimit - constrain a process's memory usage using cgroup v2.
+"""ramlimit - constrain a process's memory usage with cgroup v2 (Linux) or a Job Object (Windows).
 
 Examples:
     sudo ./ramlimit 512M ./my-server --port 8080
-    sudo ./ramlimit --high 400M --swap 0 1G python3 app.py
-    sudo ./ramlimit --attach 1234 256M
+    sudo ./ramlimit --preset gentle 3G /usr/bin/helium-browser
+    sudo ./ramlimit --profile browser
+    sudo ./ramlimit --attach-tree 1234 256M
+    ./ramlimit --list
+    ./ramlimit --stop browser
 
 Note: ramlimit's own options must come BEFORE the size argument. Everything
 after the size is passed verbatim to the command being launched.
@@ -14,35 +17,43 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sys
 from pathlib import Path
 
 from ramlimit_core import (
     Cgroup,
     IS_WINDOWS,
+    attach_tree,
     check_memory_controller,
     create_session,
     find_cgroup_root,
+    load_profiles,
     parse_size,
     parse_swap_size,
     stop_process,
+    stop_session_state,
 )
+
+MIB = 1024 ** 2
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Limit a process's memory usage with cgroup v2.",
+        description="Limit a process's memory usage with cgroup v2 (Linux) or a Job Object (Windows).",
         epilog=(
             "ramlimit's own options must appear before SIZE.\n"
             "Examples:\n"
             "  sudo ./ramlimit 512M ./server --port 8080\n"
-            "  sudo ./ramlimit --high 400M --swap 0 1G python3 app.py\n"
-            "  sudo ./ramlimit --attach 1234 256M"
+            "  sudo ./ramlimit --preset gentle 3G /usr/bin/helium-browser\n"
+            "  sudo ./ramlimit --profile browser\n"
+            "  sudo ./ramlimit --attach-tree 1234 256M"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "size", type=parse_size, metavar="SIZE", help="hard memory limit (e.g. 512M, 1G)"
+        "size", nargs="?", type=parse_size, metavar="SIZE",
+        help="hard memory limit (e.g. 512M, 1G); implied by --profile",
     )
     parser.add_argument(
         "command", nargs=argparse.REMAINDER, help="command (and arguments) to run under the limit"
@@ -51,16 +62,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--high", type=parse_size, metavar="SIZE", help="soft limit: throttle above this size"
     )
     parser.add_argument(
-        "--swap",
-        type=parse_swap_size,
-        metavar="SIZE",
+        "--swap", type=parse_swap_size, metavar="SIZE",
         help="swap limit (use 0 to disable swap for this cgroup)",
     )
     parser.add_argument(
-        "--attach",
-        type=int,
-        metavar="PID",
+        "--attach", type=int, metavar="PID",
         help="move an existing process into the cgroup instead of launching a new one",
+    )
+    parser.add_argument(
+        "--attach-tree", type=int, metavar="PID",
+        help="move an existing process and all its descendants into the cgroup",
     )
     parser.add_argument("--name", help="cgroup name (default: ramlimit-<pid>)")
     parser.add_argument(
@@ -70,11 +81,52 @@ def build_parser() -> argparse.ArgumentParser:
         "--user", metavar="USER", help="run the command as USER after placing it in the cgroup"
     )
     parser.add_argument(
-        "--oom-group",
-        action="store_true",
+        "--oom-group", action="store_true", default=None,
         help="kill every process in the cgroup together when it runs out of memory",
     )
+    parser.add_argument("--profile", metavar="NAME", help="use settings saved by the GUI")
+    parser.add_argument(
+        "--preset", choices=("gentle", "hard"), help="apply Gentle or Hard cap defaults"
+    )
+    parser.add_argument("--list", action="store_true", help="list saved profiles")
+    parser.add_argument("--stop", metavar="KEY", help="stop a session started by the GUI")
     return parser
+
+
+def apply_profile(args, parser) -> None:
+    profiles = load_profiles()
+    if args.profile not in profiles:
+        parser.error(f"unknown profile {args.profile!r} (see --list)")
+    settings = profiles[args.profile]
+    if args.size is None:
+        args.size = int(settings.get("memory_mib", 3072)) * MIB
+    if not args.command:
+        try:
+            args.command = shlex.split(settings.get("command", ""))
+        except ValueError as exc:
+            parser.error(f"bad command in profile: {exc}")
+    if args.high is None and settings.get("soft_enabled"):
+        args.high = int(settings.get("soft_mib", 2560)) * MIB
+    if args.swap is None:
+        args.swap = int(settings.get("swap_mib", 0)) * MIB
+    if args.oom_group is None:
+        args.oom_group = bool(settings.get("oom_group", False))
+
+
+def apply_preset(args) -> None:
+    """Fill in only the options the user did not set explicitly."""
+    if args.preset == "gentle":
+        if args.high is None:
+            args.high = max(MIB, int(args.size * 0.85))
+        if args.swap is None:
+            args.swap = 1024 * MIB
+        if args.oom_group is None:
+            args.oom_group = False
+    else:  # hard
+        if args.swap is None:
+            args.swap = 0
+        if args.oom_group is None:
+            args.oom_group = True
 
 
 def run_command(session) -> int:
@@ -103,16 +155,46 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.attach is not None and args.command:
-        parser.error("--attach cannot be combined with a command")
-    if args.attach is None and not args.command:
-        parser.error("a command is required unless --attach is used")
+    if args.list:
+        for name in sorted(load_profiles()):
+            print(name)
+        return 0
+
+    if args.stop:
+        if stop_session_state(args.stop):
+            print(f"ramlimit: stopped '{args.stop}'")
+            return 0
+        print(f"ramlimit: unknown session '{args.stop}'", file=sys.stderr)
+        return 1
+
+    attaching = args.attach is not None or args.attach_tree is not None
+    if args.attach is not None and args.attach_tree is not None:
+        parser.error("--attach and --attach-tree are mutually exclusive")
+    if attaching and args.command:
+        parser.error("attach modes cannot be combined with a command")
+    if not attaching and not args.command and not args.profile:
+        parser.error("a command is required unless --attach, --profile or --stop is used")
+
+    if args.profile:
+        apply_profile(args, parser)
+    if args.preset:
+        if args.size is None:
+            parser.error("--preset needs a SIZE (or --profile)")
+        apply_preset(args)
+
+    if args.size is None:
+        parser.error("SIZE is required")
     if args.high is not None and args.high > args.size:
         parser.error("--high must not exceed the hard limit (SIZE)")
+    if not attaching and not args.command:
+        parser.error("a command is required")
+    if args.oom_group is None:
+        args.oom_group = False
 
-    if args.attach is not None:
+    if attaching:
         if IS_WINDOWS:
-            parser.error("--attach is only supported on Linux")
+            parser.error("attach modes are only supported on Linux")
+        pid = args.attach if args.attach is not None else args.attach_tree
         root = args.root or find_cgroup_root()
         check_memory_controller(root)
         name = args.name or f"ramlimit-{os.getpid()}"
@@ -128,11 +210,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.oom_group:
             cg.write("memory.oom.group", 1)
 
-        cg.write("cgroup.procs", args.attach)
+        if args.attach_tree is not None:
+            pids = attach_tree(pid, cg)
+            description = f"moved PID tree of {pid} ({len(pids)} processes)"
+        else:
+            cg.write("cgroup.procs", pid)
+            description = f"moved PID {pid}"
+
         for line in (f"cgroup     : {cg.path}",
                      f"memory.max : {cg.read('memory.max')} bytes"):
             print(f"ramlimit: {line}")
-        print(f"ramlimit: moved PID {args.attach} into {cg.path}")
+        print(f"ramlimit: {description} into {cg.path}")
         print("ramlimit: cgroup is kept (remove it manually when the process exits)")
         return 0
 

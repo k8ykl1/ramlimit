@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -142,6 +147,95 @@ class SessionTests(FakeCgroupTree):
             self.assertIn(str(128 * 1024 ** 2), text)
         finally:
             session.close()
+
+
+class CliParityTests(FakeCgroupTree):
+    """Profiles, presets, list/stop and attach-tree."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.old_profile = os.environ.get("RAMLIMIT_PROFILES")
+        self.old_runtime = os.environ.get("RAMLIMIT_RUNTIME_DIR")
+        os.environ["RAMLIMIT_PROFILES"] = str(self.tmp / "profiles.json")
+        os.environ["RAMLIMIT_RUNTIME_DIR"] = str(self.tmp / "state")
+
+    def tearDown(self) -> None:
+        for key, value in (("RAMLIMIT_PROFILES", self.old_profile),
+                           ("RAMLIMIT_RUNTIME_DIR", self.old_runtime)):
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        super().tearDown()
+
+    def test_list_profiles(self) -> None:
+        core.write_profiles({"browser": {}, "server": {}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["--list"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().split(), ["browser", "server"])
+
+    def test_profile_supplies_command_and_size(self) -> None:
+        out = self.tmp / "profile-out.txt"
+        core.write_profiles({
+            "demo": {
+                "command": f"/bin/sh -c 'echo ran > {out}'",
+                "memory_mib": 128,
+                "soft_enabled": False,
+                "swap_mib": 0,
+                "oom_group": False,
+            }
+        })
+        code = cli.main(["--profile", "demo", "--root", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.read_text().strip(), "ran")
+        self.assertFalse((self.root / f"ramlimit-{os.getpid()}").exists())
+
+    def test_presets_fill_unset_options(self) -> None:
+        parser = cli.build_parser()
+        gentle = parser.parse_args(["--preset", "gentle", "512M", "true"])
+        cli.apply_preset(gentle)
+        self.assertEqual(gentle.high, int(512 * 1024 ** 2 * 0.85))
+        self.assertEqual(gentle.swap, 1024 * 1024 ** 2)
+        self.assertFalse(gentle.oom_group)
+
+        hard = parser.parse_args(["--preset", "hard", "512M", "true"])
+        cli.apply_preset(hard)
+        self.assertIsNone(hard.high)
+        self.assertEqual(hard.swap, 0)
+        self.assertTrue(hard.oom_group)
+
+    def test_attach_tree_moves_children(self) -> None:
+        parent = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & sleep 30"])
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not core.find_descendants(parent.pid):
+                time.sleep(0.05)
+            children = core.find_descendants(parent.pid)
+            self.assertTrue(children, "expected a child process")
+
+            code = cli.main(["--root", str(self.root), "--name", "tree-test",
+                             "--attach-tree", str(parent.pid), "64M"])
+            self.assertEqual(code, 0)
+            moved = (self.root / "tree-test" / "cgroup.procs").read_text().split()
+            self.assertIn(str(parent.pid), moved)
+            for child in children:
+                self.assertIn(str(child), moved)
+        finally:
+            parent.terminate()
+            parent.wait(timeout=5)
+
+    def test_stop_session_state(self) -> None:
+        proc = subprocess.Popen(["/bin/sh", "-c", "sleep 30"])
+        core.write_session_state("demo", {"pid": proc.pid})
+        code = cli.main(["--stop", "demo"])
+        self.assertEqual(code, 0)
+        self.assertFalse(core.list_session_states())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.05)
+        self.assertIsNotNone(proc.poll())
 
 
 if __name__ == "__main__":

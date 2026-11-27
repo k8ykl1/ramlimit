@@ -10,7 +10,6 @@ Requires: pip install blenderui   (Python 3.11+)
 from __future__ import annotations
 
 import getpass
-import json
 import os
 import pwd
 import re
@@ -20,7 +19,7 @@ from pathlib import Path
 
 try:
     from blenderui.components import (
-        App, Button, Checkbox, Dropdown, Label, NumberField, Panel,
+        App, Button, Checkbox, Dropdown, Histogram, Label, NumberField, Panel,
         Row, TextField,
     )
     from blenderui import host
@@ -36,16 +35,13 @@ MIB = 1024 ** 2
 MAX_MIB = 262144
 NONE = "(none)"
 
-PROFILE_PATH = Path(
-    os.environ.get("RAMLIMIT_PROFILES")
-    or Path.home() / ".config" / "ramlimit" / "profiles.json"
-)
-
-
 class RamLimitGUI:
     def __init__(self) -> None:
         self.sessions: dict[str, core.Session] = {}
         self.closed = False
+        self.history: list[float] = []
+        self.peak = 0
+        self.last_events: dict[str, int] = {}
 
         self.app_field = TextField(
             "App", "/usr/bin/helium-browser",
@@ -90,16 +86,22 @@ class RamLimitGUI:
         self.stop_button = Button("Stop", on_click=self.stop_selected)
         self.stop_all_button = Button("Stop all", on_click=self.stop_all)
 
+        self.attach_pid = TextField("Attach PID", "", placeholder="PID of an already-running app")
+        self.attach_button = Button("Attach tree", on_click=self.attach_tree)
+
         self.status = Label("Ready. Set a limit and press Start.")
         self.usage = Label("Usage: —")
+        self.peak_label = Label("Peak: —")
         self.events = Label("Events: —")
+        self.graph = Histogram([], height=3.0)
         self.start_button = Button("Start", on_click=self.start)
 
         self.app = App(
             "ramlimit", (500, 760),
             Label("Cap an app's RAM. Gentle throttles; Hard cap kills on overflow."),
             Row(self.gentle_button, self.hard_button),
-            Panel("App", self.app_field, self.run_as),
+            Panel("App", self.app_field, self.run_as,
+                  self.attach_pid, self.attach_button),
             Panel(
                 "Memory limit", self.memory, self.soft_enabled, self.soft,
                 self.swap, self.oom_group,
@@ -112,13 +114,15 @@ class RamLimitGUI:
                 "Running", self.running_choices,
                 Row(self.start_button, self.stop_button, self.stop_all_button),
             ),
-            Panel("Status", self.status, self.usage, self.events),
+            Panel("Status", self.status, self.usage, self.peak_label,
+                  self.events, self.graph),
         )
 
         if core.IS_WINDOWS:
             # Windows Job Objects only support the hard limit.
             for widget in (self.gentle_button, self.hard_button, self.soft_enabled,
-                           self.soft, self.swap, self.oom_group, self.run_as):
+                           self.soft, self.swap, self.oom_group, self.run_as,
+                           self.attach_pid, self.attach_button):
                 widget.enabled = False
             self.status.text = "Windows: hard limit only. Set the cap and press Start."
         else:
@@ -143,15 +147,10 @@ class RamLimitGUI:
 
     # -- profiles ---------------------------------------------------------------
     def load_profiles(self) -> dict:
-        try:
-            data = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        return core.load_profiles()
 
     def write_profiles(self, profiles: dict) -> None:
-        PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        PROFILE_PATH.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+        core.write_profiles(profiles)
 
     def refresh_profile_choices(self) -> None:
         names = sorted(self.load_profiles())
@@ -269,8 +268,56 @@ class RamLimitGUI:
             return
 
         self.sessions[key] = session
+        self.remember(key, session, proc.pid)
         self.refresh_running_choices()
         self.status.text = f"Running '{key}' (PID {proc.pid}, {session.backend_name})."
+
+    def remember(self, key: str, session, pid: int) -> None:
+        """Publish this session so `ramlimit --stop KEY` can find it."""
+        data = {"pid": pid, "command": session.command}
+        if session.cg is not None:
+            data["cgroup"] = str(session.cg.path)
+        core.write_session_state(key, data)
+
+    def forget(self, key: str) -> None:
+        core.remove_session_state(key)
+
+    def attach_tree(self) -> None:
+        """Move an already-running process and its children into a cgroup."""
+        if core.IS_WINDOWS:
+            self.status.text = "Attach is only supported on Linux."
+            return
+        text = self.attach_pid.value.strip()
+        try:
+            pid = int(text)
+        except ValueError:
+            self.status.text = "Enter a numeric PID to attach."
+            return
+
+        key = f"pid-{pid}"
+        if key in self.sessions:
+            self.sessions.pop(key).close()
+            self.forget(key)
+
+        memory = int(self.memory.value) * MIB
+        high = int(self.soft.value) * MIB if self.soft_enabled.value else None
+        session = core.create_session(
+            ["<attached>"], memory,
+            high=high,
+            swap=int(self.swap.value) * MIB,
+            oom_group=self.oom_group.value,
+            name=f"ramlimit-{os.getpid()}-pid-{pid}",
+        )
+        try:
+            pids = session.attach(pid)
+        except Exception as exc:
+            self.status.text = f"Attach failed: {exc}"
+            return
+
+        self.sessions[key] = session
+        self.remember(key, session, pid)
+        self.refresh_running_choices()
+        self.status.text = f"Attached {len(pids)} processes of PID {pid} to a {memory // MIB} MiB cap."
 
     def stop_selected(self) -> None:
         key = self.running_choices.value
@@ -278,12 +325,15 @@ class RamLimitGUI:
             self.status.text = "No running app selected."
             return
         self.sessions.pop(key).close()
+        self.forget(key)
         self.refresh_running_choices()
         self.status.text = f"Stopped '{key}'."
 
     def stop_all(self) -> None:
         for session in self.sessions.values():
             session.close()
+        for key in self.sessions:
+            self.forget(key)
         count = len(self.sessions)
         self.sessions.clear()
         self.refresh_running_choices()
@@ -301,8 +351,10 @@ class RamLimitGUI:
             return
         try:
             total = 0
+            cap = 0
             events: dict[str, int] = {}
             for key, session in list(self.sessions.items()):
+                cap += session.memory
                 used = session.usage()
                 if used is not None:
                     total += used
@@ -312,18 +364,32 @@ class RamLimitGUI:
                 if code is not None:
                     session.close()
                     self.sessions.pop(key)
+                    self.forget(key)
                     self.status.text = f"'{key}' exited with status {code}."
 
             self.refresh_running_choices()
-            label = "Usage"
-            if self.sessions:
-                sample = next(iter(self.sessions.values()))
-                label = sample.usage_label
+            sample = next(iter(self.sessions.values())) if self.sessions else None
+            label = sample.usage_label if sample else "Usage"
+            self.peak = max(self.peak, total)
             self.usage.text = f"{label}: {core.human_bytes(total)} across {len(self.sessions)} app(s)"
+            self.peak_label.text = f"Peak: {core.human_bytes(self.peak)}"
+
+            # Normalised history for the little bar graph.
+            fraction = min(1.0, total / cap) if cap else 0.0
+            self.history.append(fraction)
+            self.history = self.history[-40:]
+            self.graph.set_bins(self.history)
+
             self.events.text = (
                 "Events: " + ", ".join(f"{k}={v}" for k, v in sorted(events.items()))
                 if events else "Events: —"
             )
+            for name, text in (("oom_kill", "process killed by OOM"),
+                               ("max", "hard limit reached")):
+                delta = events.get(name, 0) - self.last_events.get(name, 0)
+                if delta > 0:
+                    core.notify("ramlimit", f"{text} ({delta} time(s))")
+            self.last_events = events
         finally:
             if not self.closed:
                 self.window.after(1000, self.poll)

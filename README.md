@@ -89,7 +89,11 @@ Two presets are provided: **Gentle** (soft limit at 85% of the cap, 1 GiB
 swap, OOM-group off) and **Hard cap** (no swap, kill the whole app on OOM).
 The GUI starts in Gentle mode. Profiles can be saved/loaded/deleted as JSON in
 `~/.config/ramlimit/profiles.json`, and several apps can run at once from the
-**Running** list. Usage and memory events refresh once a second.
+**Running** list. Usage, a small memory-history graph, peak usage and memory
+events refresh once a second; OOM events also produce a desktop notification
+and are logged to `~/.local/state/ramlimit/notifications.log`. Running sessions
+are published there too, so `ramlimit --stop KEY` works from the CLI. The
+**Attach PID** / **Attach tree** button caps an already-running Linux app.
 
 - `run_gui.sh` forwards `DISPLAY`/`XAUTHORITY` explicitly. If the desktop has
   no Xauthority file, it temporarily grants root access with
@@ -134,11 +138,19 @@ sudo ./ramlimit 512M ./my-server --port 8080
 # Hard limit 1 GiB, start throttling at 800 MiB, no swap
 sudo ./ramlimit --high 800M --swap 0 1G python3 app.py
 
-# Move an already-running process into a 256 MiB cgroup
-sudo ./ramlimit --attach 1234 256M
+# Move an already-running process (and its children) into a 256 MiB cgroup
+sudo ./ramlimit --attach-tree 1234 256M
 
 # Launch as your normal user, with whole-group OOM behavior
 sudo ./ramlimit --user "$USER" --oom-group 3G /usr/bin/helium-browser
+
+# Use a GUI preset, or a profile saved in the GUI
+sudo ./ramlimit --preset gentle 3G /usr/bin/helium-browser
+sudo ./ramlimit --profile browser
+
+# List saved profiles, and stop a session started by the GUI
+./ramlimit --list
+./ramlimit --stop browser
 ```
 
 `ramlimit`'s own options must appear **before** the size. Everything after the
@@ -153,8 +165,13 @@ flags freely.
 | `--high SIZE` | Soft limit (`memory.high`). Above this, the kernel throttles the process instead of killing it immediately. Must be <= `SIZE`. |
 | `--swap SIZE` | Swap limit (`memory.swap.max`). `0` disables swap for the cgroup. |
 | `--attach PID` | Move an existing process instead of launching a new one. The cgroup is left in place for you to clean up. |
+| `--attach-tree PID` | Move an existing process **and all its descendants** into the cgroup (Linux only). |
 | `--user USER` | Drop privileges to `USER` after placing the child in the cgroup (cgroup creation still needs root). |
 | `--oom-group` | Set `memory.oom.group=1`: kill the whole cgroup on OOM instead of one process. |
+| `--preset gentle\|hard` | Apply the same defaults as the GUI presets. |
+| `--profile NAME` | Use a command/limit profile saved by the GUI (SIZE and command become optional). |
+| `--list` | List saved profile names. |
+| `--stop KEY` | Stop a session started by the GUI, using its name/key. |
 | `--name NAME` | Explicit cgroup name (default: `ramlimit-<pid>`). |
 | `--root PATH` | Override the cgroup v2 mount point. |
 
@@ -175,6 +192,13 @@ flags freely.
    step. Ctrl-C/SIGTERM is forwarded to the child.
 5. Removes the cgroup when the child exits (CLI), or when you press Stop or
    close the GUI window.
+
+## Release binaries
+
+`.github/workflows/release.yml` builds both binaries on a published release
+(also runnable manually with `workflow_dispatch`): the Linux AppImage via Nix,
+and the Windows `.exe` via PyInstaller. Release builds are attached to the
+GitHub release and also uploaded as workflow artifacts.
 
 ## Tests
 

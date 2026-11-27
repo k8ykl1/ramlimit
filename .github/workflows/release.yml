@@ -1,0 +1,50 @@
+name: Build release binaries
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-appimage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v27
+        with:
+          extra_nix_config: experimental-features = nix-command flakes
+      - name: Build AppImage
+        run: nix bundle .#gui --bundler github:NixOS/bundlers#toAppImage --out-link ramlimit-gui.AppImage
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ramlimit-gui-linux
+          path: ramlimit-gui.AppImage
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ramlimit-gui.AppImage
+
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Build exe
+        run: .\build_windows.bat
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ramlimit-gui-windows
+          path: dist/ramlimit-gui.exe
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ramlimit-gui.exe

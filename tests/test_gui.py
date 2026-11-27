@@ -6,8 +6,10 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.dont_write_bytecode = True
@@ -29,6 +31,7 @@ class GuiTests(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.profiles = self.tmp / "profiles.json"
         os.environ["RAMLIMIT_PROFILES"] = str(self.profiles)
+        os.environ["RAMLIMIT_RUNTIME_DIR"] = str(self.tmp / "state")
         if "ramlimit_gui" in sys.modules:
             del sys.modules["ramlimit_gui"]
         import ramlimit_gui  # noqa: PLC0415
@@ -63,6 +66,7 @@ class GuiTests(unittest.TestCase):
         core.find_cgroup_root = self.original_find
         core.Cgroup.remove = self.original_remove
         os.environ.pop("RAMLIMIT_PROFILES", None)
+        os.environ.pop("RAMLIMIT_RUNTIME_DIR", None)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_renders_and_presets(self) -> None:
@@ -118,6 +122,56 @@ class GuiTests(unittest.TestCase):
 
         self.assertTrue(self.ui.on_close())
         self.assertEqual(self.ui.sessions, {})
+
+
+    def test_state_files_for_cli_stop(self) -> None:
+        self.ui.app_field.value = "/bin/sh -c 'sleep 30'"
+        self.ui.profile_name.value = "stateful"
+        self.ui.start()
+        self.assertIn("stateful", core.list_session_states())
+
+        self.ui.on_close()
+        self.assertNotIn("stateful", core.list_session_states())
+
+    def test_graph_peak_and_notification(self) -> None:
+        self.ui.app_field.value = "/bin/sh -c 'sleep 30'"
+        self.ui.profile_name.value = "graph"
+        self.ui.start()
+
+        session = self.ui.sessions["graph"]
+        cg = session.cg
+        assert cg is not None
+        (cg.path / "memory.current").write_text(str(64 * 1024 ** 2))
+        (cg.path / "memory.events").write_text("oom_kill 1\nmax 1\n")
+
+        self.ui.poll()
+        self.assertEqual(len(self.ui.history), 1)
+        self.assertIn("Peak:", self.ui.peak_label.text)
+        self.assertIn("oom_kill", self.ui.events.text)
+
+        log = self.tmp / "state" / "notifications.log"
+        self.assertTrue(log.exists())
+        self.assertIn("OOM", log.read_text())
+        self.ui.on_close()
+
+    def test_attach_tree(self) -> None:
+        parent = subprocess.Popen(["/bin/sh", "-c", "sleep 30 & sleep 30"])
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not core.find_descendants(parent.pid):
+                time.sleep(0.05)
+            self.ui.attach_pid.value = str(parent.pid)
+            self.ui.attach_tree()
+            key = f"pid-{parent.pid}"
+            self.assertIn(key, self.ui.sessions)
+            cg = self.ui.sessions[key].cg
+            assert cg is not None
+            moved = (cg.path / "cgroup.procs").read_text().split()
+            self.assertIn(str(parent.pid), moved)
+            self.ui.on_close()
+        finally:
+            parent.terminate()
+            parent.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -215,6 +215,9 @@ class WindowsSession:
         _resume_process(proc.pid)
         return proc
 
+    def attach(self, pid: int) -> list[int]:
+        raise RuntimeError("attaching to an existing process is not supported on Windows")
+
     def poll(self) -> int | None:
         return self.proc.poll() if self.proc else None
 
