@@ -71,9 +71,12 @@ launcher falls back to a local venv:
 ./run_gui.sh         # creates .venv, installs blenderui there, runs as root
 ```
 
-Set **App** (command plus arguments), the **Memory** limit, optional soft
-limit and swap limit, then press **Start**. The GUI shows live cgroup usage
-once a second; **Stop** terminates the app and removes the cgroup.
+Set **App** (command plus arguments) and a hard cap, then press **Start**.
+Two presets are provided: **Gentle** (soft limit at 85% of the cap, 1 GiB
+swap, OOM-group off) and **Hard cap** (no swap, kill the whole app on OOM).
+The GUI starts in Gentle mode. Profiles can be saved/loaded/deleted as JSON in
+`~/.config/ramlimit/profiles.json`, and several apps can run at once from the
+**Running** list. Usage and memory events refresh once a second.
 
 - `run_gui.sh` forwards `DISPLAY`/`XAUTHORITY` explicitly. If the desktop has
   no Xauthority file, it temporarily grants root access with
@@ -159,6 +162,20 @@ flags freely.
    step. Ctrl-C/SIGTERM is forwarded to the child.
 5. Removes the cgroup when the child exits (CLI), or when you press Stop or
    close the GUI window.
+
+## Tests
+
+```sh
+./run_tests.sh
+```
+
+The suite covers size parsing, the CLI, the Linux backend (using a simulated
+cgroup tree, so no root is needed) and the GUI when `blenderui` is installed.
+An opt-in integration test mounts a real cgroup v2 in a user namespace:
+
+```sh
+RAMLIMIT_TEST_UNSHARE=1 ./run_tests.sh
+```
 
 ## Notes and caveats
 

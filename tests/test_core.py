@@ -1,0 +1,148 @@
+"""Tests for the CLI and the Linux cgroup backend (no privileges required)."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import pathlib
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+_loader = importlib.machinery.SourceFileLoader("ramlimit_cli", str(ROOT / "ramlimit"))
+_spec = importlib.util.spec_from_loader("ramlimit_cli", _loader)
+cli = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cli)
+
+import ramlimit_core as core  # noqa: E402
+
+
+class FakeCgroupTree(unittest.TestCase):
+    """Patch the Linux backend to use a regular directory as a cgroup tree."""
+
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.root = self.tmp / "cgroup"
+        self.root.mkdir()
+        (self.root / "cgroup.controllers").write_text("cpu memory pids\n")
+        (self.root / "cgroup.subtree_control").write_text("cpu\n")
+
+        self.original_find = core.find_cgroup_root
+        self.original_remove = core.Cgroup.remove
+        core.find_cgroup_root = lambda: self.root
+
+        def remove(self):
+            if self.created and self.path.exists():
+                shutil.rmtree(self.path)
+
+        core.Cgroup.remove = remove
+
+    def tearDown(self) -> None:
+        core.find_cgroup_root = self.original_find
+        core.Cgroup.remove = self.original_remove
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class ParseSizeTests(unittest.TestCase):
+    def test_known_formats(self) -> None:
+        cases = {
+            "512M": 512 * 1024 ** 2,
+            "1G": 1024 ** 3,
+            "256Mi": 256 * 1024 ** 2,
+            "1.5g": int(1.5 * 1024 ** 3),
+            "2048": 2048,
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(core.parse_size(text), want)
+
+    def test_invalid_and_zero(self) -> None:
+        for text in ("0", "-1", "abc", "10X"):
+            with self.subTest(text=text):
+                with self.assertRaises(Exception):
+                    core.parse_size(text)
+        self.assertEqual(core.parse_swap_size("0"), 0)
+
+
+class CliTests(FakeCgroupTree):
+    def test_launch_sets_limits_and_places_pid(self) -> None:
+        out = self.tmp / "out.txt"
+        cg = self.root / "ramlimit-test"
+        script = (
+            f"echo pid=$$ > {out}; "
+            f"echo $(cat {cg}/cgroup.procs) >> {out}; "
+            f"echo $(cat {cg}/memory.max) >> {out}; "
+            f"echo $(cat {cg}/memory.high) >> {out}; "
+            f"echo $(cat {cg}/memory.swap.max) >> {out}; "
+            f"echo $(cat {cg}/memory.oom.group) >> {out}"
+        )
+        code = cli.main([
+            "--root", str(self.root), "--name", "ramlimit-test",
+            "--high", "400M", "--swap", "0", "--oom-group",
+            "512M", "/bin/sh", "-c", script,
+        ])
+        self.assertEqual(code, 0)
+        values = out.read_text().splitlines()
+        self.assertEqual(values[0].split("=")[1], values[1])  # child PID in cgroup
+        self.assertEqual(values[2], str(512 * 1024 ** 2))
+        self.assertEqual(values[3], str(400 * 1024 ** 2))
+        self.assertEqual(values[4], "0")
+        self.assertEqual(values[5], "1")
+        self.assertFalse((self.root / "ramlimit-test").exists())
+
+    def test_attach_mode(self) -> None:
+        code = cli.main(["--root", str(self.root), "--name", "attached",
+                         "--attach", "4242", "128M"])
+        self.assertEqual(code, 0)
+        cgroup = self.root / "attached"
+        self.assertEqual((cgroup / "cgroup.procs").read_text(), "4242")
+        self.assertTrue(cgroup.is_dir())  # attach mode keeps the cgroup
+
+    def test_invalid_formats(self) -> None:
+        for argv in (["--high", "1G", "512M", "true"],
+                     ["--attach", "1", "512M", "true"], ["512M"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli.main(["--root", str(self.root)] + argv)
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_bad_root_returns_error_status(self) -> None:
+        code = cli.main(["--root", str(self.tmp / "nope"), "512M", "true"])
+        self.assertEqual(code, 1)
+
+
+class SessionTests(FakeCgroupTree):
+    def test_usage_and_events(self) -> None:
+        session = core.create_session(["/bin/sh", "-c", "sleep 30"], 128 * 1024 ** 2,
+                                      root=self.root, name="session-test")
+        try:
+            proc = session.start()
+            self.assertIsNone(proc.poll())  # still running
+            cg = session.cg
+            assert cg is not None
+            (cg.path / "memory.current").write_text("12345")
+            (cg.path / "memory.events").write_text("low 0\nhigh 3\nmax 1\noom_kill 1\n")
+            self.assertEqual(session.usage(), 12345)
+            self.assertEqual(session.events(), {"low": 0, "high": 3, "max": 1, "oom_kill": 1})
+        finally:
+            session.close()
+
+    def test_describe(self) -> None:
+        session = core.create_session(["true"], 128 * 1024 ** 2,
+                                      root=self.root, name="describe-test")
+        try:
+            session.start()
+            text = "\n".join(session.describe())
+            self.assertIn("memory.max", text)
+            self.assertIn(str(128 * 1024 ** 2), text)
+        finally:
+            session.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

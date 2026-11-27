@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""A small BUI (Blender UI) GUI for ramlimit.
+"""A BUI (Blender UI) GUI for ramlimit.
 
-Run it as root so it can create cgroups, while the app itself runs as your
-normal user:
-
-    sudo -E python3 ramlimit_gui.py
+Windows:  python ramlimit_gui.py
+Linux:    sudo -E python ramlimit_gui.py   (or ./run_gui.sh / nix run .#gui)
 
 Requires: pip install blenderui   (Python 3.11+)
 """
@@ -12,14 +10,18 @@ Requires: pip install blenderui   (Python 3.11+)
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import pwd
+import re
 import shlex
 import sys
+from pathlib import Path
 
 try:
     from blenderui.components import (
-        App, Button, Checkbox, Label, NumberField, Panel, TextField,
+        App, Button, Checkbox, Dropdown, Label, NumberField, Panel,
+        Row, TextField,
     )
     from blenderui import host
 except ImportError:
@@ -32,85 +34,194 @@ import ramlimit_core as core
 
 MIB = 1024 ** 2
 MAX_MIB = 262144
+NONE = "(none)"
+
+PROFILE_PATH = Path(
+    os.environ.get("RAMLIMIT_PROFILES")
+    or Path.home() / ".config" / "ramlimit" / "profiles.json"
+)
 
 
 class RamLimitGUI:
     def __init__(self) -> None:
-        self.session: core.Session | None = None
+        self.sessions: dict[str, core.Session] = {}
         self.closed = False
 
         self.app_field = TextField(
             "App", "/usr/bin/helium-browser",
             placeholder="command and arguments, e.g. /usr/bin/helium-browser",
-            description="The program to launch. All of its child processes are limited too.",
-        )
-        self.memory = NumberField(
-            "Memory (MiB)", 3072, min=64, max=MAX_MIB, integer=True, suffix=" MiB",
-            description="Hard limit (memory.max). Exceeding it triggers an OOM kill in this cgroup.",
-        )
-        self.soft_enabled = Checkbox(
-            "Soft limit", False,
-            description="Throttle the app above this amount instead of letting it hit the hard limit.",
-        )
-        self.soft = NumberField(
-            "Soft (MiB)", 2560, min=1, max=MAX_MIB, integer=True, suffix=" MiB",
-            description="Soft limit (memory.high). Must be <= the hard limit.",
-        )
-        self.swap = NumberField(
-            "Swap (MiB)", 0, min=0, max=MAX_MIB, integer=True, suffix=" MiB",
-            description="Swap limit (memory.swap.max). 0 disables swap for this app.",
-        )
-        self.oom_group = Checkbox(
-            "Kill whole group on OOM", True,
-            description="When the limit is hit, kill the whole app at once instead of one tab/process.",
+            description="The program to launch. Its child processes are limited too.",
         )
         self.run_as = TextField(
             "Run as", os.environ.get("SUDO_USER") or getpass.getuser(),
-            description="Launch the app as this user. The cgroup is still created by root.",
+            description="Linux only: launch the app as this user; the cgroup stays owned by root.",
+        )
+        self.memory = NumberField(
+            "Hard cap (MiB)", 3072, min=64, max=MAX_MIB, integer=True, suffix=" MiB",
+            description="Hard limit. Exceeding it kills a process in the cgroup (or the whole job on Windows).",
+        )
+        self.soft_enabled = Checkbox(
+            "Soft limit", True,
+            description="Throttles above this amount instead of killing immediately. Needs swap to be effective.",
+        )
+        self.soft = NumberField(
+            "Soft (MiB)", 2560, min=1, max=MAX_MIB, integer=True, suffix=" MiB",
+            description="Soft limit. Must be below the hard cap.",
+        )
+        self.swap = NumberField(
+            "Swap (MiB)", 1024, min=0, max=MAX_MIB, integer=True, suffix=" MiB",
+            description="0 disables swap. Allow swap so the soft limit can reclaim anonymous memory.",
+        )
+        self.oom_group = Checkbox(
+            "Kill whole group on OOM", False,
+            description="Off: usually one process/tab dies. On: the whole app dies together.",
         )
 
-        self.start_button = Button("Start", on_click=self.start)
-        self.stop_button = Button("Stop", on_click=self.stop)
-        self.stop_button.enabled = False
+        self.gentle_button = Button("Gentle", on_click=lambda: self.apply_preset("gentle"))
+        self.hard_button = Button("Hard cap", on_click=lambda: self.apply_preset("hard"))
+
+        self.profile_name = TextField("Name", "", placeholder="name for these settings")
+        self.profile_choices = Dropdown("Saved", [NONE])
+        self.save_button = Button("Save", on_click=self.save_profile)
+        self.load_button = Button("Load", on_click=self.load_profile)
+        self.delete_button = Button("Delete", on_click=self.delete_profile)
+
+        self.running_choices = Dropdown("Apps", [NONE])
+        self.stop_button = Button("Stop", on_click=self.stop_selected)
+        self.stop_all_button = Button("Stop all", on_click=self.stop_all)
 
         self.status = Label("Ready. Set a limit and press Start.")
         self.usage = Label("Usage: —")
+        self.events = Label("Events: —")
+        self.start_button = Button("Start", on_click=self.start)
+
+        self.app = App(
+            "ramlimit", (500, 760),
+            Label("Cap an app's RAM. Gentle throttles; Hard cap kills on overflow."),
+            Row(self.gentle_button, self.hard_button),
+            Panel("App", self.app_field, self.run_as),
+            Panel(
+                "Memory limit", self.memory, self.soft_enabled, self.soft,
+                self.swap, self.oom_group,
+            ),
+            Panel(
+                "Profiles", self.profile_name, self.profile_choices,
+                Row(self.save_button, self.load_button, self.delete_button),
+            ),
+            Panel(
+                "Running", self.running_choices,
+                Row(self.start_button, self.stop_button, self.stop_all_button),
+            ),
+            Panel("Status", self.status, self.usage, self.events),
+        )
 
         if core.IS_WINDOWS:
             # Windows Job Objects only support the hard limit.
-            self.soft_enabled.value = False
-            for widget in (self.soft_enabled, self.soft, self.swap,
-                           self.oom_group, self.run_as):
+            for widget in (self.gentle_button, self.hard_button, self.soft_enabled,
+                           self.soft, self.swap, self.oom_group, self.run_as):
                 widget.enabled = False
-            self.status.text = "Windows: hard limit only. Set Memory and press Start."
+            self.status.text = "Windows: hard limit only. Set the cap and press Start."
+        else:
+            self.apply_preset("gentle")
+        self.refresh_profile_choices()
 
-        self.app = App(
-            "ramlimit", (470, 560),
-            Label("Cap an app's RAM with cgroup v2."),
-            Panel(
-                "App",
-                self.app_field,
-                self.run_as,
-            ),
-            Panel(
-                "Memory limit",
-                self.memory,
-                self.soft_enabled,
-                self.soft,
-                self.swap,
-                self.oom_group,
-            ),
-            self.start_button,
-            self.stop_button,
-            Panel("Status", self.status, self.usage),
-        )
+    # -- presets ----------------------------------------------------------------
+    def apply_preset(self, mode: str) -> None:
+        """Apply a Gentle or Hard-cap set of limits."""
+        memory_mib = int(self.memory.value)
+        if mode == "gentle":
+            soft_on, soft_mib, swap_mib, oom = True, max(1, int(memory_mib * 0.85)), 1024, False
+            note = "Gentle preset: soft limit + swap, single-process OOM."
+        else:
+            soft_on, soft_mib, swap_mib, oom = False, max(1, int(memory_mib * 0.85)), 0, True
+            note = "Hard cap preset: no swap, kill whole app on OOM."
+        self.soft_enabled.set_value(soft_on, notify=False)
+        self.soft.set_value(soft_mib, notify=False)
+        self.swap.set_value(swap_mib, notify=False)
+        self.oom_group.set_value(oom, notify=False)
+        self.status.text = note
 
-    # -- actions ----------------------------------------------------------------
+    # -- profiles ---------------------------------------------------------------
+    def load_profiles(self) -> dict:
+        try:
+            data = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def write_profiles(self, profiles: dict) -> None:
+        PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PROFILE_PATH.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+
+    def refresh_profile_choices(self) -> None:
+        names = sorted(self.load_profiles())
+        self.profile_choices.items = names or [NONE]
+
+    def current_settings(self) -> dict:
+        return {
+            "command": self.app_field.value,
+            "memory_mib": int(self.memory.value),
+            "soft_enabled": bool(self.soft_enabled.value),
+            "soft_mib": int(self.soft.value),
+            "swap_mib": int(self.swap.value),
+            "oom_group": bool(self.oom_group.value),
+            "run_as": self.run_as.value,
+        }
+
+    def apply_settings(self, settings: dict) -> None:
+        self.app_field.set_value(settings.get("command", ""), notify=False)
+        self.memory.set_value(settings.get("memory_mib", 3072), notify=False)
+        self.soft_enabled.set_value(bool(settings.get("soft_enabled", False)), notify=False)
+        self.soft.set_value(settings.get("soft_mib", 2560), notify=False)
+        self.swap.set_value(settings.get("swap_mib", 0), notify=False)
+        self.oom_group.set_value(bool(settings.get("oom_group", False)), notify=False)
+        self.run_as.set_value(settings.get("run_as", ""), notify=False)
+
+    def save_profile(self) -> None:
+        name = self.profile_name.value.strip()
+        if not name:
+            self.status.text = "Enter a profile name first."
+            return
+        profiles = self.load_profiles()
+        profiles[name] = self.current_settings()
+        self.write_profiles(profiles)
+        self.refresh_profile_choices()
+        self.profile_choices.set_value(name, notify=False)
+        self.status.text = f"Saved profile '{name}'."
+
+    def load_profile(self) -> None:
+        name = self.profile_choices.value
+        profiles = self.load_profiles()
+        if not name or name == NONE or name not in profiles:
+            self.status.text = "Choose a saved profile to load."
+            return
+        self.apply_settings(profiles[name])
+        self.profile_name.set_value(name, notify=False)
+        self.status.text = f"Loaded profile '{name}'."
+
+    def delete_profile(self) -> None:
+        name = self.profile_choices.value
+        profiles = self.load_profiles()
+        if not name or name == NONE or name not in profiles:
+            self.status.text = "Choose a saved profile to delete."
+            return
+        del profiles[name]
+        self.write_profiles(profiles)
+        self.refresh_profile_choices()
+        self.status.text = f"Deleted profile '{name}'."
+
+    # -- running apps -----------------------------------------------------------
+    def refresh_running_choices(self) -> None:
+        names = sorted(self.sessions) or [NONE]
+        current = self.running_choices.value
+        self.running_choices.items = names
+        if current in names:
+            self.running_choices.set_value(current, notify=False)
+        else:
+            self.running_choices.set_value(names[0], notify=False)
+
     def start(self) -> None:
-        """Validate the form, create the cgroup and launch the app in it."""
-        if self.session is not None:
-            self.stop()
-
+        """Validate the form, create the limit container and launch the app."""
         try:
             command = shlex.split(self.app_field.value)
         except ValueError as exc:
@@ -123,7 +234,7 @@ class RamLimitGUI:
         memory = int(self.memory.value) * MIB
         high = int(self.soft.value) * MIB if self.soft_enabled.value else None
         if high is not None and high >= memory:
-            self.status.text = "Soft limit must be smaller than the hard limit."
+            self.status.text = "Soft limit must be smaller than the hard cap."
             return
         swap = int(self.swap.value) * MIB
 
@@ -131,17 +242,25 @@ class RamLimitGUI:
         if user:
             try:
                 if pwd.getpwnam(user).pw_uid == os.geteuid():
-                    user = None  # already running as this user, no privilege drop needed
+                    user = None  # already this user; no privilege drop needed
             except KeyError:
                 self.status.text = f"Unknown user: {user}"
                 return
 
+        key = self.profile_name.value.strip() or Path(command[0]).name
+        if key in self.sessions:
+            self.sessions.pop(key).close()
+
+        # Each GUI session needs its own cgroup; the CLI can use the PID.
+        safe_key = re.sub(r"[^A-Za-z0-9_-]", "_", key)
+        cg_name = f"ramlimit-{os.getpid()}-{safe_key}"
         session = core.create_session(
             command, memory,
             high=high,
             swap=swap,
             oom_group=self.oom_group.value,
             user=user,
+            name=cg_name,
         )
         try:
             proc = session.start()
@@ -149,61 +268,69 @@ class RamLimitGUI:
             self.status.text = f"Error: {exc}"
             return
 
-        self.session = session
-        self.start_button.enabled = False
-        self.stop_button.enabled = True
-        self.status.text = (
-            f"Running PID {proc.pid} ({session.backend_name})"
-        )
-        self.usage.text = "Usage: —"
+        self.sessions[key] = session
+        self.refresh_running_choices()
+        self.status.text = f"Running '{key}' (PID {proc.pid}, {session.backend_name})."
 
-    def stop(self) -> None:
-        """Terminate the app and delete its cgroup."""
-        self.session.close()
-        self.session = None
-        self.start_button.enabled = True
-        self.stop_button.enabled = False
-        self.status.text = "Stopped. Cgroup removed."
-        self.usage.text = "Usage: —"
+    def stop_selected(self) -> None:
+        key = self.running_choices.value
+        if not key or key == NONE or key not in self.sessions:
+            self.status.text = "No running app selected."
+            return
+        self.sessions.pop(key).close()
+        self.refresh_running_choices()
+        self.status.text = f"Stopped '{key}'."
+
+    def stop_all(self) -> None:
+        for session in self.sessions.values():
+            session.close()
+        count = len(self.sessions)
+        self.sessions.clear()
+        self.refresh_running_choices()
+        self.status.text = f"Stopped {count} app(s)."
 
     def on_close(self) -> bool:
         """BUI vetoes a close when this returns a falsy value."""
         self.closed = True
-        if self.session is not None:
-            self.stop()
+        self.stop_all()
         return True
 
     def poll(self) -> None:
-        """Refresh usage once a second and notice when the app exits."""
+        """Refresh usage/events once a second and reap exited apps."""
         if self.closed:
             return
         try:
-            if self.session is not None:
-                used = self.session.usage()
-                label = self.session.usage_label
-                self.usage.text = (
-                    f"{label}: {core.human_bytes(used)} / {core.human_bytes(self.session.memory)}"
-                    if used is not None else f"{label}: —"
-                )
-                kills = self.session.events().get("oom_kill", 0)
-                if kills:
-                    self.status.text = f"OOM killed {kills} process(es) in this cgroup"
-
-                code = self.session.poll()
+            total = 0
+            events: dict[str, int] = {}
+            for key, session in list(self.sessions.items()):
+                used = session.usage()
+                if used is not None:
+                    total += used
+                for name, value in session.events().items():
+                    events[name] = events.get(name, 0) + value
+                code = session.poll()
                 if code is not None:
-                    self.session.close()
-                    self.session = None
-                    self.start_button.enabled = True
-                    self.stop_button.enabled = False
-                    self.status.text = f"App exited with status {code}. Cgroup removed."
+                    session.close()
+                    self.sessions.pop(key)
+                    self.status.text = f"'{key}' exited with status {code}."
+
+            self.refresh_running_choices()
+            label = "Usage"
+            if self.sessions:
+                sample = next(iter(self.sessions.values()))
+                label = sample.usage_label
+            self.usage.text = f"{label}: {core.human_bytes(total)} across {len(self.sessions)} app(s)"
+            self.events.text = (
+                "Events: " + ", ".join(f"{k}={v}" for k, v in sorted(events.items()))
+                if events else "Events: —"
+            )
         finally:
             if not self.closed:
                 self.window.after(1000, self.poll)
 
     def run(self) -> None:
-        # Force BUI's native X11 host. On Linux BUI sometimes falls back to
-        # its Tk host, which fails on systems without libtk8.6; the native
-        # host needs only libX11/libGL and supports the `after` timer too.
+        # Force BUI's native host: the Tk fallback needs libtk8.6.so, which is
+        # absent on many systems. The native host supports `after` too.
         self.window = self.app.open(native=True)
         self.window.on_close = self.on_close
         self.window.after(1000, self.poll)
