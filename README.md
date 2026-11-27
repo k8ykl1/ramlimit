@@ -62,6 +62,19 @@ This bundles Python, BUI and the libraries into a self-contained AppImage
 at runtime. Running AppImages normally needs FUSE; if unavailable, use
 `./ramlimit-gui.AppImage --appimage-extract` and run the extracted `AppRun`.
 
+### Build a Windows binary (.exe)
+
+In a Windows Command Prompt with Python 3.11+:
+
+```bat
+build_windows.bat
+```
+
+This installs PyInstaller + BUI and produces `dist\ramlimit-gui.exe`, a single
+file needing no Python install. No admin rights are needed (the Windows
+backend uses Job Objects). If the window fails silently, rebuild without
+`--noconsole` to see the error.
+
 ### Without Nix
 
 On PEP 668 systems such as Arch, do not `pip install` system-wide. The same

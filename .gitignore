@@ -1,3 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+*.spec
+build/
+dist/
+ramlimit-gui.AppImage
