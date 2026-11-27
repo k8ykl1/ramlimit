@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""ramlimit - constrain a process's memory usage using cgroup v2.
+
+Examples:
+    sudo ./ramlimit 512M ./my-server --port 8080
+    sudo ./ramlimit --high 400M --swap 0 1G python3 app.py
+    sudo ./ramlimit --attach 1234 256M
+
+Note: ramlimit's own options must come BEFORE the size argument. Everything
+after the size is passed verbatim to the command being launched.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from ramlimit_core import (
+    Cgroup,
+    check_memory_controller,
+    find_cgroup_root,
+    parse_size,
+    parse_swap_size,
+    spawn,
+    stop_process,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Limit a process's memory usage with cgroup v2.",
+        epilog=(
+            "ramlimit's own options must appear before SIZE.\n"
+            "Examples:\n"
+            "  sudo ./ramlimit 512M ./server --port 8080\n"
+            "  sudo ./ramlimit --high 400M --swap 0 1G python3 app.py\n"
+            "  sudo ./ramlimit --attach 1234 256M"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "size", type=parse_size, metavar="SIZE", help="hard memory limit (e.g. 512M, 1G)"
+    )
+    parser.add_argument(
+        "command", nargs=argparse.REMAINDER, help="command (and arguments) to run under the limit"
+    )
+    parser.add_argument(
+        "--high", type=parse_size, metavar="SIZE", help="soft limit: throttle above this size"
+    )
+    parser.add_argument(
+        "--swap",
+        type=parse_swap_size,
+        metavar="SIZE",
+        help="swap limit (use 0 to disable swap for this cgroup)",
+    )
+    parser.add_argument(
+        "--attach",
+        type=int,
+        metavar="PID",
+        help="move an existing process into the cgroup instead of launching a new one",
+    )
+    parser.add_argument("--name", help="cgroup name (default: ramlimit-<pid>)")
+    parser.add_argument(
+        "--root", type=Path, metavar="PATH", help="cgroup v2 mount point (default: autodetect)"
+    )
+    parser.add_argument(
+        "--user", metavar="USER", help="run the command as USER after placing it in the cgroup"
+    )
+    parser.add_argument(
+        "--oom-group",
+        action="store_true",
+        help="kill every process in the cgroup together when it runs out of memory",
+    )
+    return parser
+
+
+def run_command(command: list[str], cg: Cgroup, user: str | None = None) -> int:
+    """Launch a command directly into the cgroup and wait for it."""
+    try:
+        proc = spawn(cg, command, user)
+    except Exception as exc:
+        print(f"ramlimit: could not start {command[0]!r}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        print("\nramlimit: interrupted, terminating child", file=sys.stderr)
+        stop_process(proc)
+        return 130
+    finally:
+        cg.remove()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.attach is not None and args.command:
+        parser.error("--attach cannot be combined with a command")
+    if args.attach is None and not args.command:
+        parser.error("a command is required unless --attach is used")
+    if args.high is not None and args.high > args.size:
+        parser.error("--high must not exceed the hard limit (SIZE)")
+
+    root = args.root or find_cgroup_root()
+    check_memory_controller(root)
+
+    name = args.name or f"ramlimit-{os.getpid()}"
+    cg = Cgroup(root, name)
+
+    cg.enable_memory_controller()
+    cg.create()
+    cg.write("memory.max", args.size)
+    if args.high is not None:
+        cg.write("memory.high", args.high)
+    if args.swap is not None:
+        cg.write("memory.swap.max", args.swap)
+    if args.oom_group:
+        cg.write("memory.oom.group", 1)
+
+    print(f"ramlimit: cgroup     : {cg.path}")
+    print(f"ramlimit: memory.max : {cg.read('memory.max')} bytes")
+    if args.high is not None:
+        print(f"ramlimit: memory.high: {cg.read('memory.high')} bytes")
+    if args.swap is not None:
+        print(f"ramlimit: swap.max   : {cg.read('memory.swap.max')} bytes")
+
+    if args.attach is not None:
+        cg.write("cgroup.procs", args.attach)
+        print(f"ramlimit: moved PID {args.attach} into {cg.path}")
+        print("ramlimit: cgroup is kept (remove it manually when the process exits)")
+        return 0
+
+    return run_command(args.command, cg, args.user)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except RuntimeError as exc:
+        print(f"ramlimit: error: {exc}", file=sys.stderr)
+        sys.exit(1)

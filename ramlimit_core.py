@@ -1,0 +1,275 @@
+"""Shared cgroup v2 helpers for ramlimit's CLI and GUI.
+
+This module contains the parts that actually talk to cgroup v2: finding the
+mount point, parsing sizes, creating the leaf cgroup, setting limits and
+launching a process into it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pwd
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_ROOT = Path("/sys/fs/cgroup")
+
+UNIT_MULTIPLIERS = {
+    "": 1,
+    "k": 1024 ** 1,
+    "m": 1024 ** 2,
+    "g": 1024 ** 3,
+    "t": 1024 ** 4,
+    "p": 1024 ** 5,
+}
+
+
+def find_cgroup_root() -> Path:
+    """Locate the cgroup v2 mount point via /proc/mounts."""
+    try:
+        with open("/proc/mounts", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] == "cgroup2":
+                    return Path(parts[1])
+    except OSError:
+        pass
+
+    if (DEFAULT_ROOT / "cgroup.controllers").exists():
+        return DEFAULT_ROOT
+
+    raise RuntimeError(
+        "No cgroup v2 filesystem found. Mount one with:\n"
+        "  sudo mount -t cgroup2 none /sys/fs/cgroup"
+    )
+
+
+def check_memory_controller(root: Path) -> None:
+    """Fail early if this is not a cgroup v2 tree or has no memory controller."""
+    controllers_file = root / "cgroup.controllers"
+    if not controllers_file.exists():
+        raise RuntimeError(f"{root} does not look like a cgroup v2 mount point")
+    if "memory" not in controllers_file.read_text().split():
+        raise RuntimeError(f"the memory controller is not available in {controllers_file}")
+
+
+def parse_size(text: str, allow_zero: bool = False) -> int:
+    """Parse a human-readable size into bytes (512M, 1GiB, 2048, ...)."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kmgtp]?)(?:i?)b?\s*", text, re.IGNORECASE)
+    if not match:
+        raise argparse.ArgumentTypeError(
+            f"invalid size {text!r}; use e.g. 512M, 1G, 256Mi, or a byte count"
+        )
+    value = float(match.group(1)) * UNIT_MULTIPLIERS[match.group(2).lower()]
+    if value == 0 and allow_zero:
+        return 0
+    if value < 1:
+        raise argparse.ArgumentTypeError("size must be at least 1 byte")
+    return int(value)
+
+
+def parse_swap_size(text: str) -> int:
+    """Like parse_size, but 0 is allowed to disable swap entirely."""
+    return parse_size(text, allow_zero=True)
+
+
+def human_bytes(value: int) -> str:
+    """Render a byte count as a short human-readable string."""
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TiB"
+
+
+class Cgroup:
+    """A thin wrapper around a single cgroup v2 leaf directory."""
+
+    def __init__(self, root: Path, name: str):
+        self.root = root
+        self.path = root / name
+        self.created = False
+
+    def enable_memory_controller(self) -> None:
+        """Enable the memory controller for children of the root cgroup."""
+        subtree_control = self.root / "cgroup.subtree_control"
+        try:
+            enabled = set(subtree_control.read_text().split())
+        except OSError as exc:
+            raise RuntimeError(f"cannot read {subtree_control}: {exc}") from exc
+
+        if "memory" not in enabled:
+            try:
+                subtree_control.write_text("+memory")
+            except OSError as exc:
+                raise RuntimeError(
+                    f"cannot enable the memory controller in {subtree_control}: {exc}\n"
+                    "Tip: run as root (sudo)."
+                ) from exc
+
+    def create(self) -> None:
+        try:
+            self.path.mkdir()
+        except FileExistsError as exc:
+            raise RuntimeError(f"cgroup {self.path} already exists") from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot create cgroup {self.path}: {exc}\nTip: run as root (sudo)."
+            ) from exc
+        self.created = True
+
+    def write(self, attr: str, value) -> None:
+        target = self.path / attr
+        try:
+            target.write_text(str(value))
+        except OSError as exc:
+            raise RuntimeError(f"cannot set {target} to {value}: {exc}") from exc
+
+    def read(self, attr: str) -> str:
+        try:
+            return (self.path / attr).read_text().strip()
+        except OSError:
+            return "n/a"
+
+    def read_int(self, attr: str) -> int | None:
+        """Read a numeric cgroup file; None when unavailable or 'max'."""
+        text = self.read(attr)
+        if text in ("n/a", "max", ""):
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+
+    def remove(self) -> None:
+        if not self.created:
+            return
+        try:
+            self.path.rmdir()
+        except OSError as exc:
+            print(
+                f"ramlimit: warning: could not remove {self.path}: {exc}\n"
+                "          (a process or child cgroup may still be inside it)",
+                file=sys.stderr,
+            )
+
+
+def spawn(cg: Cgroup, command: list[str], user: str | None = None) -> subprocess.Popen:
+    """Start *command* inside *cg*.
+
+    The child writes its own PID to cgroup.procs after fork but before exec,
+    so there is no window in which it runs outside the cgroup. If *user* is
+    given, privileges are dropped after that write (the cgroup stays owned by
+    root, which is fine: the process only needs to be *in* it).
+    """
+    procs_path = str(cg.path / "cgroup.procs")
+
+    def place_in_cgroup() -> None:
+        with open(procs_path, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        if user:
+            account = pwd.getpwnam(user)
+            os.initgroups(user, account.pw_gid)
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+            os.environ.update(USER=user, LOGNAME=user, HOME=account.pw_dir)
+
+    try:
+        return subprocess.Popen(command, preexec_fn=place_in_cgroup)
+    except Exception:
+        cg.remove()
+        raise
+
+
+def stop_process(proc: subprocess.Popen, timeout: float = 5.0) -> None:
+    """Terminate a process, escalating to SIGKILL if it will not exit."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+class Session:
+    """One limited cgroup plus the process launched into it.
+
+    Used by the GUI, where the process must outlive the call that started it.
+    """
+
+    def __init__(
+        self,
+        command: list[str],
+        memory: int,
+        *,
+        high: int | None = None,
+        swap: int | None = None,
+        oom_group: bool = False,
+        user: str | None = None,
+        name: str | None = None,
+        root: Path | None = None,
+    ):
+        self.command = command
+        self.memory = memory
+        self.high = high
+        self.swap = swap
+        self.oom_group = oom_group
+        self.user = user
+        self.name = name or f"ramlimit-{os.getpid()}"
+        self.root = root
+        self.cg: Cgroup | None = None
+        self.proc: subprocess.Popen | None = None
+
+    def start(self) -> subprocess.Popen:
+        root = self.root or find_cgroup_root()
+        check_memory_controller(root)
+
+        self.cg = Cgroup(root, self.name)
+        self.cg.enable_memory_controller()
+        self.cg.create()
+        self.cg.write("memory.max", self.memory)
+        if self.high is not None:
+            self.cg.write("memory.high", self.high)
+        if self.swap is not None:
+            self.cg.write("memory.swap.max", self.swap)
+        if self.oom_group:
+            self.cg.write("memory.oom.group", 1)
+
+        self.proc = spawn(self.cg, self.command, self.user)
+        return self.proc
+
+    def poll(self) -> int | None:
+        """Return the exit code, or None while the process is still running."""
+        return self.proc.poll() if self.proc else None
+
+    def usage(self) -> int | None:
+        """Current memory charged to this cgroup, in bytes."""
+        return self.cg.read_int("memory.current") if self.cg else None
+
+    def events(self) -> dict[str, int]:
+        """Cgroup memory events (oom_kill, max, high, ...)."""
+        if not self.cg:
+            return {}
+        raw = self.cg.read("memory.events")
+        events = {}
+        for line in raw.splitlines():
+            key, _, value = line.partition(" ")
+            if value.strip().isdigit():
+                events[key] = int(value)
+        return events
+
+    def stop(self) -> None:
+        if self.proc:
+            stop_process(self.proc)
+
+    def close(self) -> None:
+        """Stop the process and remove the cgroup."""
+        self.stop()
+        if self.cg:
+            self.cg.remove()
+            self.cg = None

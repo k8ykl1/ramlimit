@@ -1,0 +1,147 @@
+# ramlimit
+
+A small utility that uses **cgroup v2** to cap how much RAM a process (or
+service) can use. When the process exceeds the limit, the kernel's OOM killer
+takes it down instead of letting it starve the rest of the system.
+
+There are two front ends over the same core:
+
+- `ramlimit` — a command-line tool.
+- `ramlimit_gui.py` — a small native GUI built with
+  [BUI](https://github.com/ppmpreetham/BUI) (Blender's UI toolkit).
+
+## Requirements
+
+- Linux with cgroup v2 mounted (usually `/sys/fs/cgroup`; check
+  `stat -fc %T /sys/fs/cgroup` — it should say `cgroup2`).
+- Root privileges (or delegated cgroup permissions).
+- Python 3.11+ for the GUI, plus the `blenderui` package.
+
+## Install
+
+```sh
+chmod +x ramlimit
+sudo cp ramlimit ramlimit_core.py /usr/local/bin/   # optional; keep both files together
+```
+
+## GUI with Nix
+
+`blenderui` is not in nixpkgs, so `flake.nix` packages the upstream CPython
+3.14 wheel. Everything (Python, BUI, X11/GL libraries) comes from Nix:
+
+```sh
+nix develop          # enters a shell with python314 + blenderui
+./run_gui.sh         # launcher sees BUI and skips the venv entirely
+```
+
+Or run it without entering the shell:
+
+```sh
+nix run .#gui
+```
+
+The launcher forces BUI's **native X11 host** (`BUI_HOST=native`), so it never
+falls back to the Tk host (which fails without `libtk8.6.so`). It also locates
+your Xauthority file and forwards it to root, and uses the system setuid
+`sudo` (a `sudo` from the Nix store is not setuid and cannot elevate). The
+flake also sets `LD_LIBRARY_PATH` so BUI's compiled extension finds
+`libstdc++` and the X11/GL libraries after sudo resets the environment.
+
+### Without Nix
+
+On PEP 668 systems such as Arch, do not `pip install` system-wide. The same
+launcher falls back to a local venv:
+
+```sh
+./run_gui.sh         # creates .venv, installs blenderui there, runs as root
+```
+
+Set **App** (command plus arguments), the **Memory** limit, optional soft
+limit and swap limit, then press **Start**. The GUI shows live cgroup usage
+once a second; **Stop** terminates the app and removes the cgroup.
+
+- `run_gui.sh` forwards `DISPLAY`/`XAUTHORITY` explicitly. If the desktop has
+  no Xauthority file, it temporarily grants root access with
+  `xhost +si:localuser:root` and revokes it automatically when the GUI exits
+  (`xhost` comes from the flake).
+- **Run as** defaults to `SUDO_USER`, so the browser runs as your normal user
+  instead of root. The cgroup is still created by root; the app is placed in
+  it before privileges are dropped. This matters for Chromium-based browsers,
+  which refuse to run as root.
+- **Kill whole group on OOM** maps to `memory.oom.group`, so hitting the cap
+  kills the whole app instead of a single renderer process.
+
+## CLI usage
+
+```sh
+# Hard-limit a server to 512 MiB
+sudo ./ramlimit 512M ./my-server --port 8080
+
+# Hard limit 1 GiB, start throttling at 800 MiB, no swap
+sudo ./ramlimit --high 800M --swap 0 1G python3 app.py
+
+# Move an already-running process into a 256 MiB cgroup
+sudo ./ramlimit --attach 1234 256M
+
+# Launch as your normal user, with whole-group OOM behavior
+sudo ./ramlimit --user "$USER" --oom-group 3G /usr/bin/helium-browser
+```
+
+`ramlimit`'s own options must appear **before** the size. Everything after the
+size is passed verbatim to the command, so the wrapped app can use its own
+flags freely.
+
+### Options
+
+| Option | Meaning |
+| --- | --- |
+| `SIZE` | Hard limit (`memory.max`). Accepts `512M`, `1G`, `256Mi`, `1.5g`, or raw bytes. |
+| `--high SIZE` | Soft limit (`memory.high`). Above this, the kernel throttles the process instead of killing it immediately. Must be <= `SIZE`. |
+| `--swap SIZE` | Swap limit (`memory.swap.max`). `0` disables swap for the cgroup. |
+| `--attach PID` | Move an existing process instead of launching a new one. The cgroup is left in place for you to clean up. |
+| `--user USER` | Drop privileges to `USER` after placing the child in the cgroup (cgroup creation still needs root). |
+| `--oom-group` | Set `memory.oom.group=1`: kill the whole cgroup on OOM instead of one process. |
+| `--name NAME` | Explicit cgroup name (default: `ramlimit-<pid>`). |
+| `--root PATH` | Override the cgroup v2 mount point. |
+
+## How it works
+
+1. Finds the cgroup v2 mount from `/proc/mounts`.
+2. Enables the `memory` controller in the root's `cgroup.subtree_control`.
+3. Creates a leaf cgroup (`ramlimit-<pid>`) and writes:
+   - `memory.max` — the hard limit; exceeding it triggers an OOM kill
+     scoped to this cgroup only.
+   - `memory.high` (optional) — soft limit that throttles reclaim-heavy
+     workloads before they hit the hard limit.
+   - `memory.swap.max` (optional) — maximum swap the cgroup may use.
+   - `memory.oom.group` (optional) — kill the whole cgroup together on OOM.
+4. Launches the command into the cgroup using a `preexec_fn` hook, so the
+   process is placed in the cgroup *before* `exec` — there is no window where
+   it runs unconstrained. With `--user`, privileges are dropped after that
+   step. Ctrl-C/SIGTERM is forwarded to the child.
+5. Removes the cgroup when the child exits (CLI), or when you press Stop or
+   close the GUI window.
+
+## Notes and caveats
+
+- **Permissions:** creating a cgroup and moving processes into it normally
+  requires root. On systemd systems you can also delegate a subtree to a
+  non-root user (`Delegate=yes` on a service unit) and pass that path with
+  `--root`.
+- **OOM behavior:** only processes inside this cgroup are killed on OOM, not
+  the whole system. You can read `/sys/fs/cgroup/<name>/memory.events` to see
+  `oom_kill` counts.
+- **Cleanup in attach mode:** `ramlimit` does not watch attached processes, so
+  it leaves the cgroup directory behind. Remove it with
+  `sudo rmdir /sys/fs/cgroup/<name>` once the process has exited (rmdir
+  fails while processes remain). Also, moving one PID does **not** move its
+  already-running child processes; launch the app through `ramlimit` to cap
+  the whole tree.
+- **Single-instance apps:** if the browser is already running, a second launch
+  may just hand the URL to the existing process and exit, leaving that process
+  outside the cgroup. Close the browser first, or use the GUI/CLI to launch it.
+- **What is not counted:** cgroups do not track GPU/VRAM usage, and swapping is
+  unbounded unless you pass `--swap 0` (or set swap to 0 in the GUI).
+- **`preexec_fn`:** used intentionally here to avoid a launch race. It is safe
+  in this single-threaded CLI but should not be copied into a multithreaded
+  program.
