@@ -16,9 +16,11 @@ after the size is passed verbatim to the command being launched.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 from ramlimit_core import (
@@ -26,10 +28,12 @@ from ramlimit_core import (
     IS_WINDOWS,
     attach_tree,
     check_memory_controller,
+    choose_root,
     create_session,
-    find_cgroup_root,
+    install_autostart,
     load_profiles,
     parse_size,
+    suggest_limits,
     parse_swap_size,
     stop_process,
     stop_session_state,
@@ -84,12 +88,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--oom-group", action="store_true", default=None,
         help="kill every process in the cgroup together when it runs out of memory",
     )
+    parser.add_argument("--pids", type=int, metavar="N", help="cap the number of processes (pids.max)")
+    parser.add_argument("--autostart", metavar="NAME", help="install a login autostart entry for a profile")
     parser.add_argument("--profile", metavar="NAME", help="use settings saved by the GUI")
     parser.add_argument(
         "--preset", choices=("gentle", "hard"), help="apply Gentle or Hard cap defaults"
     )
     parser.add_argument("--list", action="store_true", help="list saved profiles")
     parser.add_argument("--stop", metavar="KEY", help="stop a session started by the GUI")
+    parser.add_argument(
+        "--calibrate", type=float, metavar="MINUTES",
+        help="observe the app for MINUTES and print suggested limits (no changes applied)",
+    )
     return parser
 
 
@@ -151,6 +161,44 @@ def run_command(session) -> int:
         session.close()
 
 
+def run_calibration(session, minutes: float) -> int:
+    """Observe the app under the budget cap and print a limit suggestion."""
+    try:
+        proc = session.start()
+    except Exception as exc:
+        print(f"ramlimit: could not start {session.command[0]!r}: {exc}", file=sys.stderr)
+        session.close()
+        return 1
+
+    for line in session.describe():
+        print(f"ramlimit: {line}")
+    print(f"ramlimit: calibrating for {minutes:g} minute(s); exercise the app now", file=sys.stderr)
+
+    samples = []
+    deadline = time.monotonic() + minutes * 60
+    try:
+        while proc.poll() is None and time.monotonic() < deadline:
+            sample = session.sample()
+            if sample is not None:
+                samples.append(sample)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nramlimit: calibration interrupted", file=sys.stderr)
+    finally:
+        if proc.poll() is None:
+            stop_process(proc)
+        result = suggest_limits(samples, session.memory, min_samples=10)
+        print(json.dumps(result, indent=2))
+        if result.get("ok"):
+            print(
+                f"ramlimit: suggested --high {result['soft']} --swap {result['swap']} "
+                f"with hard cap {result['hard']} bytes",
+                file=sys.stderr,
+            )
+        session.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -158,6 +206,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.list:
         for name in sorted(load_profiles()):
             print(name)
+        return 0
+
+    if args.autostart:
+        try:
+            path, note = install_autostart(args.autostart)
+        except RuntimeError as exc:
+            print(f"ramlimit: {exc}", file=sys.stderr)
+            return 1
+        print(f"ramlimit: {path}\nramlimit: {note}")
         return 0
 
     if args.stop:
@@ -172,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--attach and --attach-tree are mutually exclusive")
     if attaching and args.command:
         parser.error("attach modes cannot be combined with a command")
+    if args.calibrate is not None and attaching:
+        parser.error("--calibrate cannot be combined with attach modes")
     if not attaching and not args.command and not args.profile:
         parser.error("a command is required unless --attach, --profile or --stop is used")
 
@@ -191,11 +250,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.oom_group is None:
         args.oom_group = False
 
+    if args.calibrate is not None:
+        if args.calibrate <= 0:
+            parser.error("--calibrate must be greater than zero")
+        # Calibration measures the app under the budget, with no soft limit.
+        session = create_session(
+            args.command, args.size,
+            name=args.name or f"ramlimit-cal-{os.getpid()}",
+            root=args.root,
+        )
+        return run_calibration(session, args.calibrate)
+
     if attaching:
         if IS_WINDOWS:
             parser.error("attach modes are only supported on Linux")
         pid = args.attach if args.attach is not None else args.attach_tree
-        root = args.root or find_cgroup_root()
+        root = choose_root(args.root)
         check_memory_controller(root)
         name = args.name or f"ramlimit-{os.getpid()}"
         cg = Cgroup(root, name)
@@ -209,6 +279,9 @@ def main(argv: list[str] | None = None) -> int:
             cg.write("memory.swap.max", args.swap)
         if args.oom_group:
             cg.write("memory.oom.group", 1)
+        if args.pids:
+            cg.enable_controller("pids")
+            cg.write("pids.max", args.pids)
 
         if args.attach_tree is not None:
             pids = attach_tree(pid, cg)
@@ -229,6 +302,7 @@ def main(argv: list[str] | None = None) -> int:
         high=args.high,
         swap=args.swap,
         oom_group=args.oom_group,
+        pids_max=args.pids,
         user=args.user,
         name=args.name or f"ramlimit-{os.getpid()}",
         root=args.root,

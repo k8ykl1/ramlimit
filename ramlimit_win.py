@@ -170,6 +170,7 @@ class WindowsSession:
         self.command = command
         self.memory = memory
         self.high = high
+        self.warned = False
         self.swap = swap
         self.oom_group = oom_group
         self.user = user
@@ -225,6 +226,18 @@ class WindowsSession:
         if not self.job:
             return None
         return _query(self.job).PeakJobMemoryUsed
+
+    def sample(self) -> dict:
+        # Job Objects only expose peak committed memory.
+        peak = self.usage() or 0
+        return {"current": peak, "working": peak, "peak": peak, "swap": 0, "stat": {}}
+
+    def check_warning(self) -> bool:
+        """Peak crossed the soft threshold; warn once (Job Object poll fallback)."""
+        if self.high and not self.warned and (self.usage() or 0) >= self.high:
+            self.warned = True
+            return True
+        return False
 
     def events(self) -> dict[str, int]:
         # Windows has no equivalent of cgroup memory.events.

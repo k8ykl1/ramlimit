@@ -174,5 +174,30 @@ class GuiTests(unittest.TestCase):
             parent.wait(timeout=5)
 
 
+    def test_learn_and_apply_suggestion(self) -> None:
+        self.ui.app_field.value = "/bin/sh -c 'sleep 30'"
+        self.ui.learn_minutes.set_value(1, notify=False)
+        self.ui.start_calibration()
+        self.assertIsNotNone(self.ui.calibration)
+
+        session = self.ui.calibration["session"]
+        cg = session.cg
+        assert cg is not None
+        (cg.path / "memory.current").write_text(str(256 * 1024 ** 2))
+        (cg.path / "memory.stat").write_text("anon 268435456\nfile 0\n")
+
+        for _ in range(12):
+            self.ui.poll()
+        self.ui.finish_calibration()
+        self.assertIsNone(self.ui.calibration)
+        self.assertTrue(self.ui.suggestion["ok"])
+        self.assertIn("Suggestion:", self.ui.suggestion_label.text)
+
+        before = self.ui.memory.value
+        self.ui.apply_suggestion()
+        self.assertLessEqual(self.ui.memory.value, before)
+        self.ui.on_close()
+
+
 if __name__ == "__main__":
     unittest.main()

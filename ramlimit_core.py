@@ -13,6 +13,8 @@ import os
 import platform
 import pwd
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +23,37 @@ from pathlib import Path
 
 IS_WINDOWS = platform.system() == "Windows"
 MIB = 1024 ** 2
+
+
+def delegated_root() -> Path | None:
+    """A cgroup subtree this user can write to without root."""
+    if IS_WINDOWS:
+        return None
+    candidates = []
+    env_root = os.environ.get("RAMLIMIT_ROOT")
+    if env_root:
+        candidates.append(Path(env_root))
+    try:
+        uid = os.getuid()
+        candidates.append(Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"))
+        candidates.append(Path(f"/sys/fs/cgroup/ramlimit-{pwd.getpwuid(uid).pw_name}"))
+    except KeyError:
+        pass
+    for path in candidates:
+        if path.is_dir() and os.access(path, os.W_OK):
+            return path
+    return None
+
+
+def can_run_unprivileged() -> bool:
+    return not IS_WINDOWS and delegated_root() is not None
+
+
+def choose_root(explicit: Path | None = None) -> Path:
+    """Explicit > delegated > system root."""
+    if explicit is not None:
+        return explicit
+    return delegated_root() or find_cgroup_root()
 
 
 def user_home() -> Path:
@@ -147,20 +180,12 @@ def notify(title: str, message: str) -> None:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {title}: {message}\n")
     except OSError:
         pass
-    if not IS_WINDOWS and shutil_which("notify-send"):
+    if not IS_WINDOWS and shutil.which("notify-send"):
         try:
             subprocess.run(["notify-send", title, message],
                            capture_output=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             pass
-
-
-def shutil_which(name: str) -> bool:
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = Path(directory) / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return True
-    return False
 
 DEFAULT_ROOT = Path("/sys/fs/cgroup")
 
@@ -240,22 +265,25 @@ class Cgroup:
         self.path = root / name
         self.created = False
 
-    def enable_memory_controller(self) -> None:
-        """Enable the memory controller for children of the root cgroup."""
+    def enable_controller(self, name: str) -> None:
+        """Enable one controller for children of the root cgroup."""
         subtree_control = self.root / "cgroup.subtree_control"
         try:
             enabled = set(subtree_control.read_text().split())
         except OSError as exc:
             raise RuntimeError(f"cannot read {subtree_control}: {exc}") from exc
 
-        if "memory" not in enabled:
+        if name not in enabled:
             try:
-                subtree_control.write_text("+memory")
+                subtree_control.write_text(f"+{name}")
             except OSError as exc:
                 raise RuntimeError(
-                    f"cannot enable the memory controller in {subtree_control}: {exc}\n"
+                    f"cannot enable the {name} controller in {subtree_control}: {exc}\n"
                     "Tip: run as root (sudo)."
                 ) from exc
+
+    def enable_memory_controller(self) -> None:
+        self.enable_controller("memory")
 
     def create(self) -> None:
         try:
@@ -409,6 +437,7 @@ class Session:
         high: int | None = None,
         swap: int | None = None,
         oom_group: bool = False,
+        pids_max: int | None = None,
         user: str | None = None,
         name: str | None = None,
         root: Path | None = None,
@@ -418,6 +447,7 @@ class Session:
         self.high = high
         self.swap = swap
         self.oom_group = oom_group
+        self.pids_max = pids_max
         self.user = user
         self.name = name or f"ramlimit-{os.getpid()}"
         self.root = root
@@ -429,7 +459,7 @@ class Session:
         """Create the cgroup and write its limits (idempotent)."""
         if self.cg is not None:
             return self.cg
-        root = self.root or find_cgroup_root()
+        root = choose_root(self.root)
         check_memory_controller(root)
 
         self.cg = Cgroup(root, self.name)
@@ -442,6 +472,9 @@ class Session:
             self.cg.write("memory.swap.max", self.swap)
         if self.oom_group:
             self.cg.write("memory.oom.group", 1)
+        if self.pids_max is not None:
+            self.cg.enable_controller("pids")
+            self.cg.write("pids.max", self.pids_max)
         return self.cg
 
     def start(self) -> subprocess.Popen:
@@ -472,6 +505,42 @@ class Session:
                 if value != "n/a":
                     lines.append(f"{label}: {value} bytes")
         return lines
+
+    def sample(self) -> dict | None:
+        """One calibration sample; working set excludes most reclaimable cache."""
+        if not self.cg:
+            return None
+        current = self.cg.read_int("memory.current")
+        if current is None:
+            return None
+        stat = {}
+        for line in self.cg.read("memory.stat").splitlines():
+            key, _, value = line.partition(" ")
+            if value.strip().isdigit():
+                stat[key] = int(value)
+        working = current
+        if stat:
+            estimate = sum(stat.get(key, 0) for key in ("anon", "shmem", "slab", "file_mapped"))
+            if estimate:
+                working = min(current, estimate)
+        peak = self.cg.read_int("memory.peak")
+        if peak is None or peak < current:
+            peak = current
+        pressure = 0.0
+        for line in self.cg.read("memory.pressure").splitlines():
+            if line.startswith("some "):
+                match = re.search(r"avg10=([\d.]+)", line)
+                if match:
+                    pressure = float(match.group(1))
+                break
+        return {
+            "current": current,
+            "working": working,
+            "peak": peak,
+            "swap": self.cg.read_int("memory.swap.current") or 0,
+            "pressure": pressure,
+            "stat": stat,
+        }
 
     def events(self) -> dict[str, int]:
         """Cgroup memory events (oom_kill, max, high, ...)."""
@@ -504,6 +573,7 @@ def create_session(
     high: int | None = None,
     swap: int | None = None,
     oom_group: bool = False,
+    pids_max: int | None = None,
     user: str | None = None,
     name: str | None = None,
     root: Path | None = None,
@@ -517,5 +587,164 @@ def create_session(
         )
     return Session(
         command, memory, high=high, swap=swap, oom_group=oom_group,
-        user=user, name=name, root=root,
+        pids_max=pids_max, user=user, name=name, root=root,
     )
+
+
+# -- autostart -------------------------------------------------------------------
+def install_autostart(name: str) -> tuple[Path, str]:
+    """Install a login autostart entry for a saved profile. No root needed."""
+    profiles = load_profiles()
+    if name not in profiles:
+        raise RuntimeError(f"unknown profile {name!r} (save it first)")
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    cli = Path(__file__).resolve().parent / "ramlimit"
+    command = [sys.executable, str(cli), "--profile", name]
+    quoted = " ".join(shlex.quote(part) for part in command)
+
+    if IS_WINDOWS:
+        startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" \
+            / "Start Menu" / "Programs" / "Startup"
+        startup.mkdir(parents=True, exist_ok=True)
+        path = startup / f"ramlimit-{safe}.bat"
+        path.write_text(f"@echo off\n{quoted}\n", encoding="utf-8")
+        return path, "Windows Startup entry installed."
+
+    if shutil.which("systemctl"):
+        directory = user_home() / ".config" / "systemd" / "user"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"ramlimit-{safe}.service"
+        path.write_text(
+            "[Unit]\nDescription=ramlimit profile " + name + "\n"
+            "[Service]\nType=simple\nExecStart=" + quoted + "\nRestart=on-failure\n"
+            "[Install]\nWantedBy=default.target\n",
+            encoding="utf-8",
+        )
+        try:
+            subprocess.run(["systemctl", "--user", "daemon-reload"],
+                           capture_output=True, timeout=10)
+            subprocess.run(["systemctl", "--user", "enable", "--now", path.name],
+                           capture_output=True, timeout=10)
+            return path, "systemd user unit enabled."
+        except (OSError, subprocess.SubprocessError):
+            return path, f"Run: systemctl --user enable --now {path.name}"
+
+    directory = user_home() / ".config" / "ramlimit" / "runit" / safe
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "run"
+    path.write_text(f"#!/bin/sh\nexec {quoted}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path, f"Runit template. As root: ln -s {path.parent} /etc/sv/ramlimit-{safe}"
+
+
+# -- automatic limit suggestions -------------------------------------------------
+def percentile(values: list[int], fraction: float) -> int:
+    """Linear-interpolated percentile of a non-empty list of byte counts."""
+    if not values:
+        return 0
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    return int(ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower))
+
+
+def round_up(value: int, unit: int) -> int:
+    return ((int(value) + unit - 1) // unit) * unit
+
+
+def available_memory() -> int | None:
+    """Bytes of memory available to new workloads, or None if unknown."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(status)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+            return int(status.ullAvailPhys)
+        except Exception:
+            return None
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def suggest_limits(
+    samples: list,
+    budget: int,
+    available: int | None = None,
+    reserve: int | None = None,
+    min_samples: int = 60,
+) -> dict:
+    """Turn calibration samples into hard/soft/swap limits.
+
+    *samples* may be byte counts or sample dicts from ``Session.sample()``.
+    The result is a suggestion only — never applied automatically.
+    """
+    values = [s.get("working", s.get("current", 0)) if isinstance(s, dict) else s
+              for s in samples]
+    values = [int(v) for v in values if v is not None]
+    if len(values) < min_samples:
+        return {
+            "ok": False,
+            "reason": f"need at least {min_samples} samples (got {len(values)})",
+            "samples": len(values),
+        }
+
+    peak = max(values)
+    p99 = percentile(values, 0.99)
+    p95 = percentile(values, 0.95)
+    p90 = percentile(values, 0.90)
+    hard = round_up(max(int(p99 * 1.15), int(peak * 1.05)) + 128 * MIB, 64 * MIB)
+
+    available = available if available is not None else available_memory()
+    if available:
+        default_reserve = max(512 * MIB, int(available * 0.10))
+        hard = min(hard, max(0, available - (reserve if reserve is not None else default_reserve)))
+    hard = min(hard, budget)
+    hard = max(round_up(64 * MIB, 64 * MIB), hard)
+
+    soft = min(p90, int(hard * 0.85))
+    soft = max(MIB, soft)
+    if soft >= hard:
+        soft = int(hard * 0.85)
+    swap = min(max(peak - soft, 0), 1024 * MIB)
+    pressure = max((s.get("pressure", 0) if isinstance(s, dict) else 0)
+                   for s in samples) if samples else 0
+
+    third = max(1, len(values) // 3)
+    early = sum(values[:third]) / third
+    late = sum(values[-third:]) / third
+    rising = late > early * 1.15 and late - early > 64 * MIB
+
+    return {
+        "ok": True,
+        "hard": int(hard),
+        "soft": int(soft),
+        "swap": int(swap),
+        "peak": int(peak),
+        "p95": int(p95),
+        "p90": int(p90),
+        "samples": len(values),
+        "rising": bool(rising),
+        "pressure": float(pressure),
+        "platform": "windows-peak" if IS_WINDOWS else "linux-workingset",
+    }

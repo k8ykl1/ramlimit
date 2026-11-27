@@ -90,7 +90,8 @@ swap, OOM-group off) and **Hard cap** (no swap, kill the whole app on OOM).
 The GUI starts in Gentle mode. Profiles can be saved/loaded/deleted as JSON in
 `~/.config/ramlimit/profiles.json`, and several apps can run at once from the
 **Running** list. Usage, a small memory-history graph, peak usage and memory
-events refresh once a second; OOM events also produce a desktop notification
+events, PSI memory pressure (`some avg10`) and an optional process cap refresh
+once a second; OOM events also produce a desktop notification
 and are logged to `~/.local/state/ramlimit/notifications.log`. Running sessions
 are published there too, so `ramlimit --stop KEY` works from the CLI. The
 **Attach PID** / **Attach tree** button caps an already-running Linux app.
@@ -105,6 +106,27 @@ are published there too, so `ramlimit --stop KEY` works from the CLI. The
   which refuse to run as root.
 - **Kill whole group on OOM** maps to `memory.oom.group`, so hitting the cap
   kills the whole app instead of a single renderer process.
+
+## No-root Linux
+
+If cgroup v2 delegation exists, ramlimit runs unprivileged: no sudo, no xhost.
+
+- **systemd**: the user manager already delegates a memory controller subtree at
+  `/sys/fs/cgroup/user.slice/user-<uid>.slice/user@<uid>.service`. Nothing to
+  install; `run_gui.sh` detects it and starts the GUI as you.
+- **runit**: enable the supplied service once as root:
+
+  ```sh
+  sudo ln -s "$PWD/contrib/runit/ramlimit" /etc/sv/ramlimit
+  sudo mkdir -p /etc/sv/ramlimit/env
+  printf 'RAMLIMIT_USER=%s\n' "$USER" | sudo tee /etc/sv/ramlimit/env/RAMLIMIT_USER
+  sudo ln -s /etc/sv/ramlimit /var/service/ramlimit
+  ```
+
+  It creates and chowns `/sys/fs/cgroup/ramlimit-<user>` at boot. After that,
+  the GUI and CLI run as you. Override the path with `RAMLIMIT_ROOT`.
+
+Without delegation, the old root path is used automatically.
 
 ## Windows
 
@@ -170,6 +192,9 @@ flags freely.
 | `--oom-group` | Set `memory.oom.group=1`: kill the whole cgroup on OOM instead of one process. |
 | `--preset gentle\|hard` | Apply the same defaults as the GUI presets. |
 | `--profile NAME` | Use a command/limit profile saved by the GUI (SIZE and command become optional). |
+| `--pids N` | Cap process count via `pids.max` (Linux). |
+| `--autostart NAME` | Install a login autostart entry for a saved profile. |
+| `--calibrate MINUTES` | Sample the app and print suggested limits. |
 | `--list` | List saved profile names. |
 | `--stop KEY` | Stop a session started by the GUI, using its name/key. |
 | `--name NAME` | Explicit cgroup name (default: `ramlimit-<pid>`). |
@@ -192,6 +217,29 @@ flags freely.
    step. Ctrl-C/SIGTERM is forwarded to the child.
 5. Removes the cgroup when the child exits (CLI), or when you press Stop or
    close the GUI window.
+
+## Learning limits automatically
+
+Use **Learn limits** in the GUI (or `--calibrate MINUTES` on the CLI) to run an
+app under the current hard cap while sampling `memory.current` and the
+`memory.stat` working-set breakdown once a second:
+
+```sh
+sudo ./ramlimit --calibrate 5 3G /usr/bin/helium-browser
+```
+
+The algorithm estimates working set as `anon + shmem + slab + file_mapped`
+(excluding most reclaimable cache), then suggests:
+
+- hard cap = round up `max(p99 × 1.15, peak × 1.05) + 128 MiB`
+- soft limit = `p90`, capped at 85% of the hard limit
+- swap = `peak − soft`, capped at 1 GiB
+
+The suggestion is clamped to your budget and to available system memory minus
+a 10% reserve, and flagged if memory is still rising. It is **only a
+suggestion** — you must click **Apply suggestion** or copy the printed flags.
+Fewer than 10 samples produces "not enough data". Windows Job Objects only
+expose peak memory, so calibration there is less precise.
 
 ## Release binaries
 
@@ -216,19 +264,10 @@ RAMLIMIT_TEST_UNSHARE=1 ./run_tests.sh
 
 ## Notes and caveats
 
-- **Permissions:** creating a cgroup and moving processes into it normally
-  requires root. On systemd systems you can also delegate a subtree to a
-  non-root user (`Delegate=yes` on a service unit) and pass that path with
-  `--root`.
-- **OOM behavior:** only processes inside this cgroup are killed on OOM, not
-  the whole system. You can read `/sys/fs/cgroup/<name>/memory.events` to see
-  `oom_kill` counts.
-- **Cleanup in attach mode:** `ramlimit` does not watch attached processes, so
-  it leaves the cgroup directory behind. Remove it with
-  `sudo rmdir /sys/fs/cgroup/<name>` once the process has exited (rmdir
-  fails while processes remain). Also, moving one PID does **not** move its
-  already-running child processes; launch the app through `ramlimit` to cap
-  the whole tree.
+- **Permissions:** use the no-root section above when available; otherwise root.
+- **OOM:** only processes in this cgroup die. See `memory.events` for `oom_kill`.
+- **Attach:** attach mode leaves the cgroup behind. Remove it with `rmdir`
+  once processes exit. Use `--attach-tree` for existing process trees.
 - **Single-instance apps:** if the browser is already running, a second launch
   may just hand the URL to the existing process and exit, leaving that process
   outside the cgroup. Close the browser first, or use the GUI/CLI to launch it.

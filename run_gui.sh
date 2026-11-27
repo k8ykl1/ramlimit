@@ -53,8 +53,16 @@ if [[ -z "$XAUTH" || ! -r "$XAUTH" ]]; then
     done
 fi
 
-if [[ "$EUID" -eq 0 ]]; then
+UNPRIVILEGED=0
+if [[ "$EUID" -ne 0 ]] && "$PY" -c \
+    "import sys; sys.path.insert(0, '$ROOT'); import ramlimit_core as c; sys.exit(0 if c.can_run_unprivileged() else 1)" \
+    2>/dev/null; then
+    UNPRIVILEGED=1
+fi
+
+if [[ "$EUID" -eq 0 || "$UNPRIVILEGED" -eq 1 ]]; then
     exec env DISPLAY="${DISPLAY:-}" XAUTHORITY="$XAUTH" \
+        LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
         BUI_HOST=native "$PY" "$ROOT/ramlimit_gui.py" "$@"
 fi
 

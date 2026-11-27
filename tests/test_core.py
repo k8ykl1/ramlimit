@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -100,6 +101,12 @@ class CliTests(FakeCgroupTree):
         self.assertEqual(values[5], "1")
         self.assertFalse((self.root / "ramlimit-test").exists())
 
+    def test_pids_cap(self) -> None:
+        code = cli.main(["--root", str(self.root), "--name", "pids-test",
+                         "--pids", "64", "512M", "/bin/true"])
+        self.assertEqual(code, 0)
+        self.assertFalse((self.root / "pids-test").exists())
+
     def test_attach_mode(self) -> None:
         code = cli.main(["--root", str(self.root), "--name", "attached",
                          "--attach", "4242", "128M"])
@@ -134,6 +141,24 @@ class SessionTests(FakeCgroupTree):
             (cg.path / "memory.events").write_text("low 0\nhigh 3\nmax 1\noom_kill 1\n")
             self.assertEqual(session.usage(), 12345)
             self.assertEqual(session.events(), {"low": 0, "high": 3, "max": 1, "oom_kill": 1})
+        finally:
+            session.close()
+
+    def test_pids_and_pressure(self) -> None:
+        session = core.create_session(["/bin/sh", "-c", "sleep 30"], 64 * 1024 ** 2,
+                                      root=self.root, name="pids-pressure", pids_max=32)
+        try:
+            session.start()
+            cg = session.cg
+            assert cg is not None
+            self.assertEqual((cg.path / "pids.max").read_text(), "32")
+            (cg.path / "memory.current").write_text("12345")
+            (cg.path / "memory.pressure").write_text(
+                "some avg10=7.50 avg60=1.00 avg300=0.10 total=0\n"
+            )
+            sample = session.sample()
+            assert sample is not None
+            self.assertEqual(sample["pressure"], 7.5)
         finally:
             session.close()
 
@@ -236,6 +261,63 @@ class CliParityTests(FakeCgroupTree):
         while time.monotonic() < deadline and proc.poll() is None:
             time.sleep(0.05)
         self.assertIsNotNone(proc.poll())
+
+
+class DelegationTests(unittest.TestCase):
+    def test_env_root_is_chosen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("RAMLIMIT_ROOT")
+            os.environ["RAMLIMIT_ROOT"] = tmp
+            try:
+                self.assertEqual(core.choose_root(), pathlib.Path(tmp))
+                self.assertTrue(core.can_run_unprivileged())
+            finally:
+                if old is None:
+                    os.environ.pop("RAMLIMIT_ROOT", None)
+                else:
+                    os.environ["RAMLIMIT_ROOT"] = old
+
+
+class AutostartTests(unittest.TestCase):
+    def test_runit_template(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            os.environ["RAMLIMIT_PROFILES"] = str(root / "profiles.json")
+            core.write_profiles({"demo": {"command": "/bin/true", "memory_mib": 128}})
+            try:
+                with mock.patch("ramlimit_core.user_home", return_value=root), \
+                     mock.patch("ramlimit_core.shutil.which", return_value=None):
+                    path, note = core.install_autostart("demo")
+                self.assertEqual(path.name, "run")
+                self.assertIn("ramlimit", path.read_text())
+                self.assertIn("ln -s", note)
+            finally:
+                os.environ.pop("RAMLIMIT_PROFILES", None)
+
+
+class SuggestTests(unittest.TestCase):
+    def test_steady_workload(self) -> None:
+        values = [512 * 1024 ** 2] * 100
+        result = core.suggest_limits(values, 4 * 1024 ** 3, 16 * 1024 ** 3)
+        self.assertTrue(result["ok"])
+        self.assertGreaterEqual(result["hard"], 512 * 1024 ** 2)
+        self.assertLess(result["soft"], result["hard"])
+        self.assertFalse(result["rising"])
+
+    def test_growing_workload(self) -> None:
+        values = [int((100 + i * 4) * 1024 ** 2) for i in range(100)]
+        result = core.suggest_limits(values, 8 * 1024 ** 3, 32 * 1024 ** 3)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["rising"])
+
+    def test_insufficient_samples(self) -> None:
+        result = core.suggest_limits([1024] * 5, 1024 ** 3)
+        self.assertFalse(result["ok"])
+
+    def test_budget_clamp(self) -> None:
+        values = [512 * 1024 ** 2] * 100
+        result = core.suggest_limits(values, 256 * 1024 ** 2, 16 * 1024 ** 3)
+        self.assertLessEqual(result["hard"], 256 * 1024 ** 2)
 
 
 if __name__ == "__main__":

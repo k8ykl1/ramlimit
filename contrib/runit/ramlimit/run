@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runit service: delegate a cgroup v2 subtree to one normal user.
+# Enable with: sudo ln -s /path/to/ramlimit/contrib/runit/ramlimit /etc/sv/ramlimit
+# Set RAMLIMIT_USER in env/USER file, or change the default below.
+set -e
+
+USER_NAME=${RAMLIMIT_USER:-ak09}
+CGROUP=/sys/fs/cgroup
+
+mkdir -p "$CGROUP/ramlimit-$USER_NAME"
+chown "$USER_NAME" "$CGROUP/ramlimit-$USER_NAME"
+
+if ! grep -qw memory "$CGROUP/cgroup.subtree_control" 2>/dev/null; then
+    echo +memory > "$CGROUP/cgroup.subtree_control"
+fi
+
+# Keep the service alive; delegation itself is the work.
+exec tail -f /dev/null
