@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import pwd
 import re
 import subprocess
 import sys
 from pathlib import Path
+
+IS_WINDOWS = platform.system() == "Windows"
 
 DEFAULT_ROOT = Path("/sys/fs/cgroup")
 
@@ -202,6 +205,9 @@ class Session:
     Used by the GUI, where the process must outlive the call that started it.
     """
 
+    backend_name = "cgroup v2"
+    usage_label = "Usage"
+
     def __init__(
         self,
         command: list[str],
@@ -251,6 +257,17 @@ class Session:
         """Current memory charged to this cgroup, in bytes."""
         return self.cg.read_int("memory.current") if self.cg else None
 
+    def describe(self) -> list[str]:
+        lines = [f"cgroup     : {self.cg.path if self.cg else '?'}"]
+        if self.cg:
+            for attr, label in (("memory.max", "memory.max "),
+                                ("memory.high", "memory.high"),
+                                ("memory.swap.max", "swap.max   ")):
+                value = self.cg.read(attr)
+                if value != "n/a":
+                    lines.append(f"{label}: {value} bytes")
+        return lines
+
     def events(self) -> dict[str, int]:
         """Cgroup memory events (oom_kill, max, high, ...)."""
         if not self.cg:
@@ -273,3 +290,27 @@ class Session:
         if self.cg:
             self.cg.remove()
             self.cg = None
+
+
+def create_session(
+    command: list[str],
+    memory: int,
+    *,
+    high: int | None = None,
+    swap: int | None = None,
+    oom_group: bool = False,
+    user: str | None = None,
+    name: str | None = None,
+    root: Path | None = None,
+):
+    """Return a Session for the current platform."""
+    if IS_WINDOWS:
+        from ramlimit_win import WindowsSession
+
+        return WindowsSession(
+            command, memory, high=high, swap=swap, oom_group=oom_group, user=user
+        )
+    return Session(
+        command, memory, high=high, swap=swap, oom_group=oom_group,
+        user=user, name=name, root=root,
+    )

@@ -76,6 +76,14 @@ class RamLimitGUI:
         self.status = Label("Ready. Set a limit and press Start.")
         self.usage = Label("Usage: —")
 
+        if core.IS_WINDOWS:
+            # Windows Job Objects only support the hard limit.
+            self.soft_enabled.value = False
+            for widget in (self.soft_enabled, self.soft, self.swap,
+                           self.oom_group, self.run_as):
+                widget.enabled = False
+            self.status.text = "Windows: hard limit only. Set Memory and press Start."
+
         self.app = App(
             "ramlimit", (470, 560),
             Label("Cap an app's RAM with cgroup v2."),
@@ -128,7 +136,7 @@ class RamLimitGUI:
                 self.status.text = f"Unknown user: {user}"
                 return
 
-        session = core.Session(
+        session = core.create_session(
             command, memory,
             high=high,
             swap=swap,
@@ -145,7 +153,7 @@ class RamLimitGUI:
         self.start_button.enabled = False
         self.stop_button.enabled = True
         self.status.text = (
-            f"Running PID {proc.pid} in {session.cg.path if session.cg else '?'}"
+            f"Running PID {proc.pid} ({session.backend_name})"
         )
         self.usage.text = "Usage: —"
 
@@ -172,9 +180,10 @@ class RamLimitGUI:
         try:
             if self.session is not None:
                 used = self.session.usage()
+                label = self.session.usage_label
                 self.usage.text = (
-                    f"Usage: {core.human_bytes(used)} / {core.human_bytes(self.session.memory)}"
-                    if used is not None else "Usage: —"
+                    f"{label}: {core.human_bytes(used)} / {core.human_bytes(self.session.memory)}"
+                    if used is not None else f"{label}: —"
                 )
                 kills = self.session.events().get("oom_kill", 0)
                 if kills:

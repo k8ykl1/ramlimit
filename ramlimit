@@ -19,11 +19,12 @@ from pathlib import Path
 
 from ramlimit_core import (
     Cgroup,
+    IS_WINDOWS,
     check_memory_controller,
+    create_session,
     find_cgroup_root,
     parse_size,
     parse_swap_size,
-    spawn,
     stop_process,
 )
 
@@ -76,13 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_command(command: list[str], cg: Cgroup, user: str | None = None) -> int:
-    """Launch a command directly into the cgroup and wait for it."""
+def run_command(session) -> int:
+    """Launch a command into the platform's limit container and wait for it."""
     try:
-        proc = spawn(cg, command, user)
+        proc = session.start()
     except Exception as exc:
-        print(f"ramlimit: could not start {command[0]!r}: {exc}", file=sys.stderr)
+        print(f"ramlimit: could not start {session.command[0]!r}: {exc}", file=sys.stderr)
+        session.close()
         return 1
+
+    for line in session.describe():
+        print(f"ramlimit: {line}")
 
     try:
         return proc.wait()
@@ -91,7 +96,7 @@ def run_command(command: list[str], cg: Cgroup, user: str | None = None) -> int:
         stop_process(proc)
         return 130
     finally:
-        cg.remove()
+        session.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,36 +110,42 @@ def main(argv: list[str] | None = None) -> int:
     if args.high is not None and args.high > args.size:
         parser.error("--high must not exceed the hard limit (SIZE)")
 
-    root = args.root or find_cgroup_root()
-    check_memory_controller(root)
-
-    name = args.name or f"ramlimit-{os.getpid()}"
-    cg = Cgroup(root, name)
-
-    cg.enable_memory_controller()
-    cg.create()
-    cg.write("memory.max", args.size)
-    if args.high is not None:
-        cg.write("memory.high", args.high)
-    if args.swap is not None:
-        cg.write("memory.swap.max", args.swap)
-    if args.oom_group:
-        cg.write("memory.oom.group", 1)
-
-    print(f"ramlimit: cgroup     : {cg.path}")
-    print(f"ramlimit: memory.max : {cg.read('memory.max')} bytes")
-    if args.high is not None:
-        print(f"ramlimit: memory.high: {cg.read('memory.high')} bytes")
-    if args.swap is not None:
-        print(f"ramlimit: swap.max   : {cg.read('memory.swap.max')} bytes")
-
     if args.attach is not None:
+        if IS_WINDOWS:
+            parser.error("--attach is only supported on Linux")
+        root = args.root or find_cgroup_root()
+        check_memory_controller(root)
+        name = args.name or f"ramlimit-{os.getpid()}"
+        cg = Cgroup(root, name)
+
+        cg.enable_memory_controller()
+        cg.create()
+        cg.write("memory.max", args.size)
+        if args.high is not None:
+            cg.write("memory.high", args.high)
+        if args.swap is not None:
+            cg.write("memory.swap.max", args.swap)
+        if args.oom_group:
+            cg.write("memory.oom.group", 1)
+
         cg.write("cgroup.procs", args.attach)
+        for line in (f"cgroup     : {cg.path}",
+                     f"memory.max : {cg.read('memory.max')} bytes"):
+            print(f"ramlimit: {line}")
         print(f"ramlimit: moved PID {args.attach} into {cg.path}")
         print("ramlimit: cgroup is kept (remove it manually when the process exits)")
         return 0
 
-    return run_command(args.command, cg, args.user)
+    session = create_session(
+        args.command, args.size,
+        high=args.high,
+        swap=args.swap,
+        oom_group=args.oom_group,
+        user=args.user,
+        name=args.name or f"ramlimit-{os.getpid()}",
+        root=args.root,
+    )
+    return run_command(session)
 
 
 if __name__ == "__main__":

@@ -10,11 +10,14 @@ There are two front ends over the same core:
 - `ramlimit_gui.py` — a small native GUI built with
   [BUI](https://github.com/ppmpreetham/BUI) (Blender's UI toolkit).
 
+Linux uses cgroup v2; Windows uses Job Objects. macOS is not supported.
+
 ## Requirements
 
 - Linux with cgroup v2 mounted (usually `/sys/fs/cgroup`; check
-  `stat -fc %T /sys/fs/cgroup` — it should say `cgroup2`).
-- Root privileges (or delegated cgroup permissions).
+  `stat -fc %T /sys/fs/cgroup` — it should say `cgroup2`), plus root
+  privileges (or delegated cgroup permissions); **or**
+- Windows 10+ (Job Objects need no elevation).
 - Python 3.11+ for the GUI, plus the `blenderui` package.
 
 ## Install
@@ -47,6 +50,18 @@ your Xauthority file and forwards it to root, and uses the system setuid
 flake also sets `LD_LIBRARY_PATH` so BUI's compiled extension finds
 `libstdc++` and the X11/GL libraries after sudo resets the environment.
 
+### Build a Linux binary (AppImage)
+
+```sh
+./build_appimage.sh        # produces ramlimit-gui.AppImage
+./ramlimit-gui.AppImage
+```
+
+This bundles Python, BUI and the libraries into a self-contained AppImage
+(~99 MB). It is still Linux-only and still needs sudo/root, X11 and cgroup v2
+at runtime. Running AppImages normally needs FUSE; if unavailable, use
+`./ramlimit-gui.AppImage --appimage-extract` and run the extracted `AppRun`.
+
 ### Without Nix
 
 On PEP 668 systems such as Arch, do not `pip install` system-wide. The same
@@ -70,6 +85,29 @@ once a second; **Stop** terminates the app and removes the cgroup.
   which refuse to run as root.
 - **Kill whole group on OOM** maps to `memory.oom.group`, so hitting the cap
   kills the whole app instead of a single renderer process.
+
+## Windows
+
+```sh
+python -m pip install blenderui
+python ramlimit_gui.py
+```
+
+or from the command line:
+
+```sh
+python ramlimit 3G C:\path\to\app.exe
+```
+
+No sudo, X11 or Nix is needed. The Windows backend creates a **Job Object**
+with a job-wide committed-memory limit and places the app (and its children)
+in it. Only the hard limit exists on Windows: soft limit, swap and "Run as"
+are ignored in the GUI. `--attach` is Linux-only. The Windows backend is
+written against documented Win32 APIs but is **untested on Windows** in this
+repository.
+
+The AppImage build below is Linux-only; on Windows, run the Python files
+directly.
 
 ## CLI usage
 
